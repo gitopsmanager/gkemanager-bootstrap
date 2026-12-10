@@ -26,9 +26,9 @@ VERSION_RE = re.compile(r"^1\.[0-9]{2}$")
 MACHINE_RE = re.compile(r"^[a-z][a-z0-9]*-[a-z0-9-]+$")
 NS_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 RESOURCE_RE = re.compile(r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$")
-# A zone prefix names its certificate secret as it is, on every cloud: letters,
-# digits and dashes; an underscore is refused, never rewritten.
-PREFIX_RE = re.compile(r"^[A-Za-z0-9-]+$")
+# A zone prefix names its certificate secret as it is, on every cloud:
+# lower-case letters, digits and dashes; anything else is refused, never rewritten.
+PREFIX_RE = re.compile(r"^[a-z0-9-]+$")
 
 SPEC_KEYS = {"name", "project", "location", "zone_prefix", "dns_zone", "kubernetes_version",
              "network", "node_pools", "global_namespaces"}
@@ -76,8 +76,8 @@ def validate(spec):
         errors.append(f"location: a region (europe-west1) or a zone (europe-west1-b), got {spec['location']!r}")
     if not VERSION_RE.match(str(spec["kubernetes_version"])):
         errors.append("kubernetes_version: major.minor, e.g. 1.36")
-    if not PREFIX_RE.match(str(spec["zone_prefix"])):
-        errors.append(f"zone_prefix: letters, digits and '-' only ('_' is not allowed), got {spec['zone_prefix']!r}")
+    if not PREFIX_RE.fullmatch(str(spec["zone_prefix"])):
+        errors.append(f"zone_prefix: lower-case letters, digits and '-' only, got {spec['zone_prefix']!r}")
     if not str(spec["dns_zone"]).endswith(".") and "." not in str(spec["dns_zone"]):
         errors.append("dns_zone: a DNS name, e.g. gce-dev.client.example.com")
     net = spec["network"]

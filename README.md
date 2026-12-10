@@ -15,6 +15,11 @@ Open source under the [Apache License 2.0](LICENSE). Copyright GitOps Manager, S
 > Cloud. Expect changes, and don't use
 > it for clusters you depend on yet.
 
+Terraform is pinned (`scripts/install_terraform.sh 1.17.1` in each workflow) and
+never goes backwards: before each `terraform init`, `run_terraform_stage.sh`
+reads which Terraform last wrote that state (`scripts/terraform_version_guard.sh`)
+and installs that one instead when it is newer.
+
 ## What a run does
 
 Actions -> **bootstrap-create-cluster** -> Run workflow, with the cluster's
@@ -31,10 +36,11 @@ only.
 Then it records the cluster in `clusters/<name>.outputs.json` (project,
 location, network, DNS endpoint), which core-stack's install reads.
 
-The file's own `node_pools` are not made by the create. Install the core stack
-with `install_node_pool_operator` on: Config Connector then makes them from the
-CD repo, and the bootstrap pool goes
-([`4-handover`](terraform/create-cluster/4-handover/README.md), not built yet).
+The file's own `node_pools` are not made by the create. Install the core stack,
+then hand the cluster over (Node pools, "Hand over from the create"): Config
+Connector makes them from the CD repo, and the bootstrap pool goes
+([`4-handover`](terraform/create-cluster/4-handover/README.md); built, not yet
+tested).
 
 Config Connector's identity changes only through
 [`bootstrap-cluster-identities.yml`](.github/workflows/bootstrap-cluster-identities.yml)
