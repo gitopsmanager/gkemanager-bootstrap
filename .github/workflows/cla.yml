@@ -21,7 +21,8 @@
 #
 # Repository or organisation variable CLA_ALLOWLIST: accounts that never need
 # to sign (the organisation's own), comma-separated. Bots are always exempt.
-# The merge rule on main requires the status check "cla".
+# The merge rule on main requires the status check
+# "cla - comment recheck to trigger".
 name: cla
 
 on:
