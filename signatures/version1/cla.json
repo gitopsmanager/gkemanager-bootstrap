@@ -1,3 +1,13 @@
 {
-  "signedContributors": []
+  "signedContributors": [
+    {
+      "name": "affinity7software",
+      "id": 150609836,
+      "comment_id": 7597479368,
+      "created_at": "2026-12-10T19:14:25Z",
+      "repoId": 1441853902,
+      "pullRequestNo": 2,
+      "cla_commit": "c969d95d685aee1b9d188a348288ae2d2236c3b7"
+    }
+  ]
 }
