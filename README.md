@@ -7,6 +7,7 @@ and [`aksmanager-bootstrap`](https://github.com/gitopsmanager/aksmanager-bootstr
 Then install the core stack on the cluster with
 [core-stack](https://github.com/gitopsmanager/core-stack)'s `install-core-stack.yml`.
 updated 10/12/2026
+again
 
 Open source under the [Apache License 2.0](LICENSE). Copyright GitOps Manager, S.L.
 
