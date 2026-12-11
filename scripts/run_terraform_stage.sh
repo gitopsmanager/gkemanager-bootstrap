@@ -13,6 +13,16 @@
 # (Config Connector's identity: terraform/cluster-identities/cnrm, stage identity-cnrm).
 # The state is .../clusters/<cluster>/<stage>/ either way.
 #
+# STATE_KEY, when set, is the state's prefix in the bucket instead of
+# projects/<project>/clusters/<cluster>/<stage> (the environment units:
+# environments/<environment>/network and .../dns, terraform/README.md).
+# Unset, nothing changes.
+#
+# PLAN_DESTROY=1: the plan is of the removal of everything in the state
+# (terraform plan -destroy); the mode stays plan or apply, and apply applies
+# that plan. Only the environment workflows set it; the create never does.
+# Unset, nothing changes.
+#
 # NO_DESTROY=1: the plan is refused, before anything is applied, when it would
 # delete or replace anything (an identity update may add and change, never
 # remove: scripts/plan_guard.py).
@@ -119,9 +129,11 @@ stage="$1" project="$2" cluster="$3" bucket="$4" mode="$5" tfvars="$6"
 dir="${STAGE_DIR:-terraform/create-cluster/$stage}"
 [ -d "$dir" ] || { echo "::error::No stage $stage ($dir)"; exit 1; }
 case "$mode" in plan|apply) ;; *) echo "::error::mode must be plan or apply"; exit 1 ;; esac
+plan_args=()
+[ "${PLAN_DESTROY:-}" != 1 ] || plan_args=(-destroy)
 
 cp "$tfvars" "$dir/create.auto.tfvars.json"
-key="projects/$project/clusters/$cluster/$stage"
+key="${STATE_KEY:-projects/$project/clusters/$cluster/$stage}"
 
 # tf_run <what> <terraform args...>: one locking command, apart from the step.
 # Sets rc.
@@ -164,7 +176,7 @@ terraform -chdir="$dir" init -input=false -reconfigure \
 echo "::endgroup::"
 
 # -detailed-exitcode: 0 no changes, 2 changes, 1 error.
-tf_run "$stage plan" -chdir="$dir" plan -input=false -no-color -detailed-exitcode -out=tfplan
+tf_run "$stage plan" -chdir="$dir" plan -input=false -no-color -detailed-exitcode -out=tfplan "${plan_args[@]}"
 case "$rc" in
   0) echo "$stage: no changes" ;;
   2) echo "$stage: changes planned" ;;

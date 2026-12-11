@@ -35,7 +35,8 @@
 #   GCP_SERVICE_ACCOUNT             with it: the service account the run acts as
 #   CREATE_CLUSTER_STATE_BUCKET     the GCS bucket for the stages' state
 #   SECRETS_PROJECT                 the shared services project (Secret Manager)
-#   DNS_PROJECT                     optional: the Cloud DNS zone's project (default SECRETS_PROJECT)
+#   DNS_PROJECT                     optional: the Cloud DNS zone's project (default SECRETS_PROJECT);
+#                                   a cluster file's optional dns_project is used instead of it
 #   GOM_APP_CLIENT_ID               the GitHub App that commits the record (secret
 #                                   GOM_APP_PRIVATE_KEY); required
 #   CD_REPO                         owner/name of the CD repo

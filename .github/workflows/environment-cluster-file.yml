@@ -1,0 +1,152 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+# Write clusters/<cluster>.json for a cluster in an environment: the file
+# bootstrap-create-cluster.yml reads, filled in from the environment
+# (environments/<environment>.json: project, zone, the zone's project) and what
+# its workflows recorded (environments/<environment>.outputs.json: the network,
+# the subnet and its secondary ranges), plus the few inputs below. Opt-in: a
+# cluster file written by hand is as good.
+#
+# The file names the zone's project (dns_project), so the create grants
+# external-dns its role there whatever the repository's DNS_PROJECT is: two
+# environments may keep their zones in two projects.
+#
+#   validate the environment file
+#   -> build the cluster file and check it with the create's own validation
+#      (scripts/create_cluster.py), and that its control plane range overlaps
+#      no other cluster's on the same network
+#   -> commit clusters/<cluster>.json
+#
+# After that the file is yours to edit (more pools, other sizes, namespaces),
+# and this never touches it again: a run for a cluster whose file exists is
+# refused, so it is safe to run twice. dry_run prints the file and commits
+# nothing.
+#
+# It creates nothing in Google Cloud and does not sign in there: it reads and
+# writes this repo only, on GitHub's own runner.
+#
+# Order: environment-network.yml (which records the network, made or named),
+# environment-dns.yml, this, then bootstrap-create-cluster.yml with the same
+# cluster name.
+#
+# Repository variables:
+#   GOM_APP_CLIENT_ID   the GitHub App that commits the file (secret
+#                       GOM_APP_PRIVATE_KEY); required, as for the create
+name: environment-cluster-file
+
+run-name: "Environment ${{ inputs.environment }}: cluster file ${{ inputs.cluster }}${{ inputs.dry_run && ' (print only)' || '' }} -- ${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "The environment file's name: environments/<environment>.json"
+        required: true
+        type: string
+      cluster:
+        description: "Cluster name: writes clusters/<cluster>.json"
+        required: true
+        type: string
+      kubernetes_version:
+        description: "Kubernetes version, major.minor (e.g. 1.36)"
+        required: true
+        type: string
+      location:
+        description: "A region (regional cluster) or a zone; empty: the environment's region"
+        type: string
+        default: ""
+      master_cidr:
+        description: "A /28 for the control plane, outside the network's ranges; one per cluster"
+        type: string
+        default: "172.16.0.0/28"
+      system_machine_type:
+        description: "Machine type of the system pool"
+        type: string
+        default: "e2-standard-4"
+      general_machine_type:
+        description: "Machine type of the general pool"
+        type: string
+        default: "e2-standard-8"
+      node_count:
+        description: "Nodes per zone in each pool"
+        type: number
+        default: 1
+      dry_run:
+        description: "Print the file; commit nothing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: environment-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  cluster-file:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v7
+
+      # The file is committed as the GitHub App: fail now.
+      - name: Check the GitHub App
+        if: ${{ !inputs.dry_run }}
+        env:
+          APP_ID: ${{ vars.GOM_APP_CLIENT_ID }}
+          APP_KEY: ${{ secrets.GOM_APP_PRIVATE_KEY }}
+        run: |
+          [ -n "$APP_ID" ] && [ -n "$APP_KEY" ] || { echo "::error::The GitHub App is required: repository variable GOM_APP_CLIENT_ID and secret GOM_APP_PRIVATE_KEY"; exit 1; }
+
+      - name: Write the cluster file
+        id: write
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          CLUSTER: ${{ inputs.cluster }}
+          KUBERNETES_VERSION: ${{ inputs.kubernetes_version }}
+          LOCATION: ${{ inputs.location }}
+          MASTER_CIDR: ${{ inputs.master_cidr }}
+          SYSTEM_MACHINE_TYPE: ${{ inputs.system_machine_type }}
+          GENERAL_MACHINE_TYPE: ${{ inputs.general_machine_type }}
+          NODE_COUNT: ${{ inputs.node_count }}
+        run: |
+          set -euo pipefail
+          [[ "$ENVIRONMENT" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] || { echo "::error::Not an environment file name: $ENVIRONMENT (environments/<environment>.json)"; exit 1; }
+          [[ "$CLUSTER" =~ ^[a-z][a-z0-9-]{0,38}[a-z0-9]$ ]] || { echo "::error::Not a GKE cluster name: $CLUSTER"; exit 1; }
+          [[ "$NODE_COUNT" =~ ^[0-9]+$ ]] || { echo "::error::node_count: a whole number, got $NODE_COUNT"; exit 1; }
+          python3 scripts/environment.py validate --environment "$ENVIRONMENT"
+          python3 scripts/environment.py cluster-file --environment "$ENVIRONMENT" --cluster "$CLUSTER" \
+            --kubernetes-version "$KUBERNETES_VERSION" --location "$LOCATION" --master-cidr "$MASTER_CIDR" \
+            --system-machine-type "$SYSTEM_MACHINE_TYPE" --general-machine-type "$GENERAL_MACHINE_TYPE" \
+            --node-count "$NODE_COUNT"
+          echo "clusters/$CLUSTER.json:"
+          cat "clusters/$CLUSTER.json"
+          echo "Wrote clusters/$CLUSTER.json. It is yours to edit now. Next: bootstrap-create-cluster.yml with cluster $CLUSTER." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Token for this repo
+        id: record_app
+        if: ${{ !inputs.dry_run }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GOM_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GOM_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      # As the create records a cluster: through a pull request squash-merged
+      # with retries (gitopsmanager/Auto-Commit-Squash-Merge), as the GitHub App.
+      - name: Commit the cluster file
+        if: ${{ !inputs.dry_run }}
+        uses: gitopsmanager/Auto-Commit-Squash-Merge@v2
+        with:
+          token: ${{ steps.record_app.outputs.token }}
+          repo_owner: ${{ github.repository_owner }}
+          repo_name: ${{ github.event.repository.name }}
+          path: .
+          repo_path_rel: clusters
+          cluster: ${{ inputs.cluster }}
+          skip_if_unchanged: "true"
+          push_auth: token
+          commit_message: "Cluster file ${{ inputs.cluster }} for environment ${{ inputs.environment }} (run ${{ github.run_id }})"

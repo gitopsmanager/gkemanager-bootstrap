@@ -1,0 +1,12 @@
+{
+  "name": "dev",
+  "domain": "acme.com",
+  "project": "acme-dev",
+  "region": "europe-west1",
+  "network": { "create": true, "cidr": "10.20.0.0/16" },
+  "nat": { "create": true },
+  "dns": {
+    "public_zone": { "create": true },
+    "private_zone": { "create": true }
+  }
+}

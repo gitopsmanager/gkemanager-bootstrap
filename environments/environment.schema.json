@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GKE environment",
+  "description": "environments/<name>.json: the network, NAT and Cloud DNS zones the clusters of one environment share. Every piece has create: true makes it (environment-network.yml, environment-dns.yml), false names the existing one instead, or none. scripts/environment.py validates the file, dependencies included; this schema describes the same shape for editors.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "domain", "project", "region", "network", "nat", "dns"],
+  "properties": {
+    "name": {
+      "description": "The environment, e.g. dev. Also the DNS zone prefix and the prefix of every resource made here. It need not be the file's name: the workflows' environment input is the file's stem (environments/<environment>.json), which keys the state and the record.",
+      "type": "string",
+      "pattern": "^[a-z]([a-z0-9-]{0,18}[a-z0-9])?$"
+    },
+    "domain": {
+      "description": "A domain you own. The zones are <name>.gcp.<domain>, public and private with the same name.",
+      "type": "string",
+      "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$"
+    },
+    "project": {
+      "description": "The Google Cloud project the network, the zones and the environment's clusters are in. Each environment file names its own; two files may name two projects.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{4,28}[a-z0-9]$"
+    },
+    "region": {
+      "description": "The region of the subnet and the NAT, e.g. europe-west1.",
+      "type": "string",
+      "pattern": "^[a-z]+-[a-z]+[0-9]$"
+    },
+    "network": {
+      "description": "create true: a VPC (<name>-vpc), one subnet in the region (<name>-gke) with secondary ranges for pods and services, all carved from cidr. create false: the existing VPC, subnet and secondary ranges by name, or none of them.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["create", "cidr"],
+          "properties": {
+            "create": { "const": true },
+            "cidr": {
+              "description": "A private IPv4 range between a /8 and a /20, e.g. 10.20.0.0/16. Nodes get the first sixteenth, services the second, pods the upper half.",
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["create"],
+          "dependentRequired": {
+            "network": ["subnetwork", "pods_range", "services_range"],
+            "subnetwork": ["network", "pods_range", "services_range"],
+            "pods_range": ["network", "subnetwork", "services_range"],
+            "services_range": ["network", "subnetwork", "pods_range"]
+          },
+          "properties": {
+            "create": { "const": false },
+            "network": { "description": "The existing VPC's name.", "$ref": "#/$defs/resource_name" },
+            "subnetwork": { "description": "Its subnet in the region.", "$ref": "#/$defs/resource_name" },
+            "pods_range": { "description": "The subnet's secondary range for pods.", "$ref": "#/$defs/resource_name" },
+            "services_range": { "description": "The subnet's secondary range for services.", "$ref": "#/$defs/resource_name" }
+          }
+        }
+      ]
+    },
+    "nat": {
+      "description": "create true: a Cloud Router and one Cloud NAT for the network (made here or named). Needs a network.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["create"],
+      "properties": {
+        "create": { "type": "boolean" }
+      }
+    },
+    "dns": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["public_zone", "private_zone"],
+      "properties": {
+        "public_zone": {
+          "description": "create true: the public Cloud DNS zone <name>.gcp.<domain>. Its name servers must then be added at the registrar or in the parent zone, by hand.",
+          "$ref": "#/$defs/zone"
+        },
+        "private_zone": {
+          "description": "create true: the private Cloud DNS zone of the same name, attached to the network. Needs a network.",
+          "$ref": "#/$defs/zone"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "resource_name": {
+      "type": "string",
+      "pattern": "^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$"
+    },
+    "zone": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["create"],
+          "properties": {
+            "create": { "const": true }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["create"],
+          "dependentRequired": { "project": ["managed_zone"] },
+          "properties": {
+            "create": { "const": false },
+            "managed_zone": {
+              "description": "The existing zone's Cloud DNS name (not its DNS name). Left out: no zone.",
+              "$ref": "#/$defs/resource_name"
+            },
+            "project": {
+              "description": "The existing zone's project, when it is not the environment's.",
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{4,28}[a-z0-9]$"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

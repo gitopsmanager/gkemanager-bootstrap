@@ -1,0 +1,381 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+# One Let's Encrypt wildcard certificate for an environment's zone
+# (*.<name>.gcp.<domain>): issued by DNS-01 against the environment's PUBLIC
+# Cloud DNS zone (terraform/lets-encrypt) and stored in the shared services
+# project's Secret Manager as <name>-dns-zone-certs (tls.crt, tls.key, ca.crt),
+# which core-stack's zone certificate ExternalSecrets read. The Google Cloud
+# port of eksmanager-bootstrap's Let's Encrypt pipeline; here the workflow runs
+# Terraform itself (there is no CodeBuild project to hand it to). Opt-in.
+#
+#   validate the environment file; the public zone as environment-dns.yml
+#   recorded it (made there, or the existing one the file names)
+#   -> the zone is delegated (its NS records resolve publicly)
+#   -> the secret's guards (below)
+#   -> terraform/lets-encrypt, its own state
+#      (gs://<bucket>/environments/<environment>/lets-encrypt/)
+#   -> print the certificate's expiry
+#
+# Run it after environment-dns.yml, once the zone's name servers are added at
+# the registrar or in the parent zone; and again to renew. Renewal is by hand:
+# nothing here is scheduled, so run this workflow again before the certificate
+# runs out (Let's Encrypt's last 90 days). A run reissues only when the
+# certificate has fewer than 30 days left, and changes nothing before that, so
+# it is safe to re-run at any time. dry_run plans and changes nothing.
+#
+# staging (on by default, as on AWS): Let's Encrypt's staging endpoint, whose
+# certificates chain to an untrusted root but whose rate limits are far
+# higher. First run with it on, to prove the whole path; then run with it off,
+# and real certificates replace the staging ones at once. Leave it off after
+# that.
+#
+# What a run refuses, before anything is issued or written:
+#   - a secret <name>-dns-zone-certs that this pipeline did not write (no label
+#     managed-by=terraform): a certificate saved by hand is never overwritten
+#   - staging on, when the secret holds a production certificate: a trusted
+#     certificate is never replaced by an untrusted one
+#   - an empty state when the secret is there and is the pipeline's: the state
+#     was lost, and applying would try to make the secret again
+#
+# Runs on GitHub's own runner, as environment-network.yml does (its header has
+# the why), and signs in as a service account of its own, which setup.sh makes
+# with ENVIRONMENTS=1 (gom-environment-certs): only this workflow file on the
+# main branch may act as it. It may write record sets in the environment
+# projects' zones (the challenge; it cannot make or delete a zone), the
+# <prefix>-dns-zone-certs secrets and no other secret, and the state under
+# environments/<environment>/lets-encrypt/, which holds the certificate's
+# private key and which neither the network's nor the zones' sign-in can read.
+# A public zone the file names in another project needs that project in
+# setup.sh's ENVIRONMENT_PROJECTS.
+#
+# Repository variables: environment-network.yml's provider and bucket, and
+#   ENVIRONMENTS_CERTS_SERVICE_ACCOUNT  the service account the run acts as
+#                         (setup.sh with ENVIRONMENTS=1 prints it)
+#   SECRETS_PROJECT       the shared services project (Secret Manager), the create's
+#   LETS_ENCRYPT_EMAIL    the ACME account's contact: a real, monitored address.
+#                         Changing it later can recreate the account
+#   COST_LABEL_NAME, COST_LABEL_VALUE   optional: a cost label on the secret
+name: lets-encrypt
+
+run-name: "Environment ${{ inputs.environment }}: Let's Encrypt${{ inputs.staging && ' (staging)' || '' }}${{ inputs.dry_run && ' (plan only)' || '' }} -- ${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "The environment file's name: environments/<environment>.json"
+        required: true
+        type: string
+      staging:
+        description: "Let's Encrypt staging: an untrusted root, for proving the path. Off for the real certificate."
+        type: boolean
+        default: true
+      dry_run:
+        description: "Plan only; issue and write nothing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write    # Workload Identity Federation
+
+concurrency:
+  group: environment-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  STATE_BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
+  SECRETS_PROJECT: ${{ vars.SECRETS_PROJECT }}
+  MODULE: terraform/lets-encrypt
+  TF_IN_AUTOMATION: "1"
+
+jobs:
+  certificate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v7
+
+      - name: Check the settings
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          WIP: ${{ vars.ENVIRONMENTS_WORKLOAD_IDENTITY_PROVIDER }}
+          SA: ${{ vars.ENVIRONMENTS_CERTS_SERVICE_ACCOUNT }}
+          EMAIL: ${{ vars.LETS_ENCRYPT_EMAIL }}
+        run: |
+          set -euo pipefail
+          [[ "$ENVIRONMENT" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] || { echo "::error::Not an environment file name: $ENVIRONMENT (environments/<environment>.json)"; exit 1; }
+          [ -f "environments/$ENVIRONMENT.json" ] || { echo "::error::No environments/$ENVIRONMENT.json"; exit 1; }
+          [ -n "$STATE_BUCKET" ] || { echo "::error::Repository variable CREATE_CLUSTER_STATE_BUCKET is not set (see the top of environment-network.yml)"; exit 1; }
+          [ -n "$SECRETS_PROJECT" ] || { echo "::error::Repository variable SECRETS_PROJECT is not set: the shared services project, where the certificate is stored"; exit 1; }
+          [ -n "$EMAIL" ] || { echo "::error::Repository variable LETS_ENCRYPT_EMAIL is not set: Let's Encrypt requires a registration contact"; exit 1; }
+          [ -n "$WIP" ] && [ -n "$SA" ] || { echo "::error::Repository variables ENVIRONMENTS_WORKLOAD_IDENTITY_PROVIDER and ENVIRONMENTS_CERTS_SERVICE_ACCOUNT are not set: run setup.sh with ENVIRONMENTS=1, which makes the sign-ins and prints them"; exit 1; }
+
+      # Before the sign-in: the file, and the public zone on record. A zone
+      # missing here must fail the run, never issue for nothing.
+      - name: Validate the environment file
+        id: prepare
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          EMAIL: ${{ vars.LETS_ENCRYPT_EMAIL }}
+          STAGING: ${{ inputs.staging }}
+        run: |
+          set -euo pipefail
+          python3 scripts/environment.py validate --environment "$ENVIRONMENT"
+          python3 scripts/environment.py lets-encrypt-tfvars --environment "$ENVIRONMENT" \
+            --email "$EMAIL" --staging "$STAGING" --secrets-project "$SECRETS_PROJECT"
+          if [ "$STAGING" = true ]; then
+            echo "NOTE: staging issues from an untrusted root -- browsers warn and gRPC clients fail outright. Correct for proving the path and for rebuild testing, wrong for anything anyone actually uses."
+          fi
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.ENVIRONMENTS_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.ENVIRONMENTS_CERTS_SERVICE_ACCOUNT }}
+
+      - name: Install Terraform
+        # Pinned: must match the other Terraform runs.
+        shell: bash
+        run: bash scripts/install_terraform.sh 1.17.1
+
+      - name: Tools
+        run: |
+          set -euo pipefail
+          command -v gcloud >/dev/null || { echo "::error::gcloud is not on this runner: add google-github-actions/setup-gcloud after the sign-in"; exit 1; }
+          terraform version
+          gcloud --version | head -1
+          openssl version
+
+      # Let's Encrypt resolves the challenge from the internet: until the
+      # zone's name servers are added at the registrar or in the parent zone,
+      # DNS-01 can only time out, minutes later and saying nothing of why.
+      - name: The zone is delegated
+        env:
+          DNS_NAME: ${{ steps.prepare.outputs.dns_name }}
+          ZONE: ${{ steps.prepare.outputs.managed_zone }}
+          ZONE_PROJECT: ${{ steps.prepare.outputs.zone_project }}
+        run: |
+          set -euo pipefail
+          visibility=$(gcloud dns managed-zones describe "$ZONE" --project "$ZONE_PROJECT" --format 'value(visibility)')
+          [ "$visibility" = public ] || { echo "::error::$ZONE in $ZONE_PROJECT is not a public zone ($visibility): Let's Encrypt can only see a public one"; exit 1; }
+          if ! command -v dig >/dev/null; then
+            echo "::warning::dig is not on this runner: the delegation of $DNS_NAME is not checked"
+            exit 0
+          fi
+          # An existing zone the file names may be a parent of the environment's
+          # name: then there is no delegation of that name to check.
+          zone_dns=$(gcloud dns managed-zones describe "$ZONE" --project "$ZONE_PROJECT" --format 'value(dnsName)')
+          if [ "${zone_dns%.}" != "$DNS_NAME" ]; then
+            echo "::warning::$ZONE serves ${zone_dns%.}, not $DNS_NAME itself: its delegation is not checked"
+            exit 0
+          fi
+          zone_ns=$(gcloud dns managed-zones describe "$ZONE" --project "$ZONE_PROJECT" --format 'value(nameServers)' | tr ';' '\n' | tr 'A-Z' 'a-z' | sort)
+          seen_ns=$(dig +short NS "$DNS_NAME" @8.8.8.8 | tr 'A-Z' 'a-z' | sort)
+          if [ -z "$seen_ns" ]; then
+            echo "::error::$DNS_NAME has no NS records on the internet yet. Add the zone's name servers at the registrar or in the parent zone (environment-dns.yml printed them), wait for them to resolve, and run again:"
+            echo "$zone_ns"
+            exit 1
+          fi
+          if [ "$seen_ns" != "$zone_ns" ]; then
+            echo "::warning::$DNS_NAME is delegated to other name servers than the zone's. The internet sees:"
+            echo "$seen_ns"
+            echo "the zone is served by:"
+            echo "$zone_ns"
+          else
+            echo "$DNS_NAME is delegated to the zone's name servers."
+          fi
+
+      # The secret as it is now. Its value is read only for the certificate's
+      # issuer and is never printed.
+      - name: The secret's guards
+        id: guard
+        env:
+          SECRET: ${{ steps.prepare.outputs.secret }}
+          STAGING: ${{ inputs.staging }}
+        run: |
+          set -euo pipefail
+          exists=false
+          renew=false
+          if labels=$(gcloud secrets describe "$SECRET" --project "$SECRETS_PROJECT" --format 'json(labels)' 2>"$RUNNER_TEMP/describe.err"); then
+            exists=true
+            owner=$(printf '%s' "$labels" | python3 -c 'import json, sys; print((json.load(sys.stdin) or {}).get("labels", {}).get("managed-by", ""))')
+            if [ "$owner" != terraform ]; then
+              echo "::error::$SECRET in $SECRETS_PROJECT was not written by this pipeline (label managed-by='$owner'): a certificate saved by hand is never overwritten. Remove it, or keep managing it by hand."
+              exit 1
+            fi
+            issuer=$(gcloud secrets versions access latest --secret "$SECRET" --project "$SECRETS_PROJECT" 2>/dev/null |
+                     python3 -c 'import json, sys; print(json.load(sys.stdin).get("tls.crt", ""))' 2>/dev/null |
+                     openssl x509 -noout -issuer 2>/dev/null || true)
+            if [ -z "$issuer" ]; then
+              echo "$SECRET holds no certificate yet."
+            elif printf '%s' "$issuer" | grep -q -i staging; then
+              echo "$SECRET holds a staging certificate ($issuer)."
+              if [ "$STAGING" != true ]; then
+                # Terraform renews only inside min_days_remaining, so a staging
+                # certificate would otherwise stay for about two months.
+                echo "staging is off: it is replaced by a production certificate in this run."
+                renew=true
+              fi
+            else
+              echo "$SECRET holds a production certificate ($issuer)."
+              if [ "$STAGING" = true ]; then
+                echo "::error::$SECRET holds a production certificate and staging is on: a trusted certificate is never replaced by an untrusted one. Run with staging off (to renew), or test staging in another environment."
+                exit 1
+              fi
+            fi
+          elif grep -q -i 'NOT_FOUND\|not found' "$RUNNER_TEMP/describe.err"; then
+            echo "$SECRET does not exist yet: this run creates it."
+          else
+            echo "::error::Could not read $SECRET in $SECRETS_PROJECT: $(cat "$RUNNER_TEMP/describe.err")"
+            exit 1
+          fi
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+          echo "renew=$renew" >> "$GITHUB_OUTPUT"
+
+      - name: Variables
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          EMAIL: ${{ vars.LETS_ENCRYPT_EMAIL }}
+          STAGING: ${{ inputs.staging }}
+          RENEW: ${{ steps.guard.outputs.renew }}
+          COST_LABEL_NAME: ${{ vars.COST_LABEL_NAME }}
+          COST_LABEL_VALUE: ${{ vars.COST_LABEL_VALUE }}
+        run: |
+          set -euo pipefail
+          runtime=$(python3 -c 'import json, os; print(json.dumps({
+            "cost_label_name": os.environ.get("COST_LABEL_NAME", ""),
+            "cost_label_value": os.environ.get("COST_LABEL_VALUE", ""),
+          }))')
+          renew=()
+          [ "$RENEW" != true ] || renew=(--renew-now)
+          python3 scripts/environment.py lets-encrypt-tfvars --environment "$ENVIRONMENT" \
+            --email "$EMAIL" --staging "$STAGING" --secrets-project "$SECRETS_PROJECT" --runtime "$runtime" "${renew[@]}"
+          cp build/environment/lets-encrypt.auto.tfvars.json "$MODULE/lets-encrypt.auto.tfvars.json"
+
+      - name: terraform init
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          SECRET: ${{ steps.prepare.outputs.secret }}
+          SECRET_EXISTS: ${{ steps.guard.outputs.exists }}
+        run: |
+          set -euo pipefail
+          key="environments/$ENVIRONMENT/lets-encrypt"
+          # Never older than the Terraform that last wrote this state.
+          need=$(bash scripts/terraform_version_guard.sh gcs "$STATE_BUCKET" "$key")
+          if [ -n "$need" ]; then
+            bash scripts/install_terraform.sh "$need" >/dev/null
+            export PATH="${RUNNER_TEMP:-/tmp}/terraform-${need}:$PATH"
+            echo "${RUNNER_TEMP:-/tmp}/terraform-${need}" >> "$GITHUB_PATH"
+          fi
+          terraform -chdir="$MODULE" init -input=false -reconfigure \
+            -backend-config="bucket=$STATE_BUCKET" \
+            -backend-config="prefix=$key"
+          # Empty-state guard, as on AWS and Azure. An empty state while the
+          # secret is there and is the pipeline's means the state was lost,
+          # not never created: applying would try to make the secret again.
+          managed=$(terraform -chdir="$MODULE" state list 2>/dev/null | grep -c -v '^data\.' || true)
+          if [ "${managed:-0}" -eq 0 ] && [ "$SECRET_EXISTS" = true ]; then
+            echo "::error::The state gs://$STATE_BUCKET/$key is empty, but $SECRET is in $SECRETS_PROJECT and is the pipeline's: the state has been lost. The bucket is versioned: restore the state object's earlier version (gcloud storage ls -a gs://$STATE_BUCKET/$key/), or delete the secret if this really is a fresh start."
+            exit 1
+          fi
+
+      # Reconcile the state with the ACME endpoint in use, as the AWS buildspec
+      # does. Staging and production are separate servers and the account is
+      # registered on one of them: after staging changes, acme_certificate's
+      # refresh would ask the new server about an account it has never seen
+      # (accountDoesNotExist) and the plan would die there. So the certificate
+      # and the registration are dropped from the state (state rm, not
+      # destroy: nothing is revoked, the superseded certificate is left to
+      # expire) and made again on the new server. The account key is kept. The
+      # secret is not touched: it gets a new version.
+      - name: Reconcile the ACME endpoint
+        id: endpoint
+        env:
+          STAGING: ${{ inputs.staging }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          module = os.environ["MODULE"]
+
+          def tf(*args):
+              return subprocess.run(["terraform", f"-chdir={module}", *args],
+                                    capture_output=True, text=True, check=True).stdout
+
+          def output(**kv):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  for k, v in kv.items():
+                      f.write(f"{k}={v}\n")
+
+          want_staging = os.environ["STAGING"] == "true"
+          wanted = "staging" if want_staging else "production"
+
+          raw = tf("state", "pull").strip()
+          state = json.loads(raw) if raw else {}
+
+          # The registration's id is the account URL, so the endpoint recorded
+          # in the state can be read straight off it.
+          recorded_url = None
+          for r in state.get("resources", []):
+              if r.get("type") == "acme_registration":
+                  for i in r.get("instances", []):
+                      a = i.get("attributes") or {}
+                      recorded_url = a.get("registration_url") or a.get("id")
+
+          if not recorded_url:
+              print(f"OK: no ACME registration in state -- first run on {wanted}.")
+              output(moved="false")
+              sys.exit(0)
+
+          have_staging = "acme-staging" in recorded_url
+          if have_staging == want_staging:
+              print(f"OK: state is already on the {wanted} endpoint.")
+              output(moved="false")
+              sys.exit(0)
+
+          have = "staging" if have_staging else "production"
+          print(f"ACME endpoint changed: {have} -> {wanted}.")
+          stale = [a for a in tf("state", "list").splitlines()
+                   if a.startswith(("acme_certificate.", "acme_registration."))]
+          if os.environ["DRY_RUN"] == "true":
+              print("dry_run: nothing is removed from the state, so nothing can be planned either. A real run would")
+              print(f"issue a new certificate on {wanted} for: {', '.join(stale) or '(nothing)'}")
+              output(moved="true")
+              sys.exit(0)
+          for addr in stale:
+              print(f"  removing {addr} from state (not destroying it)")
+              tf("state", "rm", addr)
+          print(f"OK: state reconciled -- these will be recreated against {wanted}.")
+          print("NOTE: the superseded certificate is left to expire, not revoked.")
+          output(moved="true")
+          PY
+
+      # -detailed-exitcode: 0 no changes, 2 changes, 1 error. dry_run stops at
+      # the plan. Values are sensitive in the plan; only names and the expiry
+      # are printed.
+      - name: terraform plan and apply
+        if: ${{ !(inputs.dry_run && steps.endpoint.outputs.moved == 'true') }}
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          rc=0
+          terraform -chdir="$MODULE" plan -input=false -no-color -out=tfplan -detailed-exitcode || rc=$?
+          case "$rc" in
+            0) echo "PLAN: no changes (the certificate is not inside its renewal window)" ;;
+            2) echo "PLAN: changes, listed above" ;;
+            *) echo "::error::terraform plan failed"; exit "$rc" ;;
+          esac
+          if [ "$DRY_RUN" = true ]; then
+            echo "dry_run: nothing applied."
+            exit 0
+          fi
+          if [ "$rc" = 2 ]; then
+            terraform -chdir="$MODULE" apply -input=false -no-color tfplan
+          fi
+          # Printed every run, including those that renew nothing: the cheapest
+          # check that renewal is still working.
+          terraform -chdir="$MODULE" output -json certificate_expiry | tee -a "$GITHUB_STEP_SUMMARY"

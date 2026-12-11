@@ -1,0 +1,309 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+# An environment's Cloud DNS zones, from nothing: <name>.gcp.<domain>, public
+# and private with the same name, the private one attached to the environment's
+# network (terraform/environment/dns), as environments/<environment>.json asks
+# for them. Opt-in: the create (bootstrap-create-cluster.yml) still takes zones
+# that exist already, and this is one way to have them.
+#
+#   validate the environment file (every switch and what it depends on)
+#   -> terraform/environment/dns, its own state
+#      (gs://<bucket>/environments/<environment>/dns/)
+#   -> record it (environments/<environment>.outputs.json, section "dns")
+#   -> print the public zone's name servers
+#
+# The name servers must then be added as NS records for <name>.gcp.<domain> at
+# the registrar or in the parent zone. That cannot be automated from here, and
+# until it is done nothing outside resolves the zone (Let's Encrypt included).
+#
+# Each switch in the file that is off makes nothing: a zone with create false
+# is only recorded when the file names an existing one.
+#
+# Order. Create: environment-network.yml first (a private zone made here is
+# attached to the network, which must be recorded), then this, then
+# environment-cluster-file.yml. Tear down in reverse: the clusters, then this,
+# then environment-network.yml.
+#
+# `environment` is the file's name without .json; it also names the state and
+# the record. `name` inside the file names the zones.
+#
+# action apply only adds and changes: a plan that would delete or replace
+# anything is refused before it is applied, unless force is set.
+#
+# action destroy removes the zones this made, and only those. It is refused,
+# before anything is planned, when a clusters/*.json still uses the zone or a
+# zone still holds records other than its own NS and SOA, unless force is set
+# (those records are then deleted first); and confirm must repeat the
+# environment.
+#
+# Safe to re-run: an apply that is up to date plans no changes, and a destroy
+# of what is gone has nothing to do. dry_run plans (the apply, or the destroy)
+# and changes nothing. Two runs for the same environment, this workflow's or
+# environment-network.yml's, queue rather than race.
+#
+# Runs on GitHub's own runner, as environment-network.yml does (its header has
+# the why), and signs in as a service account of its own
+# (gom-environment-dns): only this workflow file on the main branch may act as
+# it, and it may manage Cloud DNS in the environment projects and read and
+# write the state under environments/<environment>/dns/, nothing else.
+#
+# Repository variables: environment-network.yml's provider, bucket and App, and
+#   ENVIRONMENTS_DNS_SERVICE_ACCOUNT    the service account the run acts as
+#                                       (setup.sh with ENVIRONMENTS=1 prints it)
+#   COST_LABEL_NAME, COST_LABEL_VALUE   optional: a cost label on the zones
+name: environment-dns
+
+run-name: "Environment ${{ inputs.environment }}: dns ${{ inputs.action }}${{ inputs.dry_run && ' (plan only)' || '' }} -- ${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "The environment file's name: environments/<environment>.json"
+        required: true
+        type: string
+      action:
+        description: "apply: create or update. destroy: remove what this made."
+        required: true
+        type: choice
+        default: apply
+        options:
+          - apply
+          - destroy
+      dry_run:
+        description: "Plan only; change nothing"
+        type: boolean
+        default: false
+      confirm:
+        description: "For destroy: the environment again, as typed above"
+        type: string
+        default: ""
+      force:
+        description: "apply: allow a plan that deletes or replaces. destroy: go on although something still depends on the zones, deleting the records left in them"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write    # Workload Identity Federation
+
+concurrency:
+  group: environment-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  STATE_BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
+  TFVARS: build/environment/dns.auto.tfvars.json
+
+jobs:
+  dns:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v7
+
+      - name: Check the inputs
+        id: inputs
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTION: ${{ inputs.action }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CONFIRM: ${{ inputs.confirm }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          [[ "$ENVIRONMENT" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] || { echo "::error::Not an environment file name: $ENVIRONMENT (environments/<environment>.json)"; exit 1; }
+          [ -f "environments/$ENVIRONMENT.json" ] || { echo "::error::No environments/$ENVIRONMENT.json (copy environments/example-dev.json)"; exit 1; }
+          case "$ACTION" in
+            apply) ;;
+            destroy)
+              [ "$CONFIRM" = "$ENVIRONMENT" ] || { echo "::error::To destroy, confirm must be the environment again ($ENVIRONMENT)"; exit 1; } ;;
+            *) echo "::error::action must be apply or destroy"; exit 1 ;;
+          esac
+          # The stage script's mode: plan, or apply that plan. A destroy is the
+          # same two with the plan turned round (PLAN_DESTROY, below).
+          mode=apply; [ "$DRY_RUN" != true ] || mode=plan
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      # The record at the end is committed as the GitHub App: fail now, not after
+      # the run has done its work.
+      - name: Check the GitHub App
+        if: ${{ !inputs.dry_run }}
+        env:
+          APP_ID: ${{ vars.GOM_APP_CLIENT_ID }}
+          APP_KEY: ${{ secrets.GOM_APP_PRIVATE_KEY }}
+        run: |
+          [ -n "$APP_ID" ] && [ -n "$APP_KEY" ] || { echo "::error::The GitHub App is required: repository variable GOM_APP_CLIENT_ID and secret GOM_APP_PRIVATE_KEY"; exit 1; }
+
+      - name: Check the settings
+        env:
+          WIP: ${{ vars.ENVIRONMENTS_WORKLOAD_IDENTITY_PROVIDER }}
+          SA: ${{ vars.ENVIRONMENTS_DNS_SERVICE_ACCOUNT }}
+          BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
+        run: |
+          set -euo pipefail
+          [ -n "$BUCKET" ] || { echo "::error::Repository variable CREATE_CLUSTER_STATE_BUCKET is not set (see the top of environment-network.yml)"; exit 1; }
+          [ -n "$WIP" ] && [ -n "$SA" ] || { echo "::error::Repository variables ENVIRONMENTS_WORKLOAD_IDENTITY_PROVIDER and ENVIRONMENTS_DNS_SERVICE_ACCOUNT are not set: run setup.sh with ENVIRONMENTS=1, which makes the sign-ins and prints them"; exit 1; }
+
+      # Before the sign-in and before anything is created: the file, every
+      # switch, and what each depends on (a private zone needs the network,
+      # made and recorded by environment-network.yml, or named).
+      - name: Validate the environment file
+        id: prepare
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTION: ${{ inputs.action }}
+          COST_LABEL_NAME: ${{ vars.COST_LABEL_NAME }}
+          COST_LABEL_VALUE: ${{ vars.COST_LABEL_VALUE }}
+        run: |
+          set -euo pipefail
+          python3 scripts/environment.py validate --environment "$ENVIRONMENT"
+          runtime=$(python3 -c 'import json, os; print(json.dumps({
+            "cost_label_name": os.environ.get("COST_LABEL_NAME", ""),
+            "cost_label_value": os.environ.get("COST_LABEL_VALUE", ""),
+          }))')
+          destroy=()
+          [ "$ACTION" != destroy ] || destroy=(--destroy)
+          python3 scripts/environment.py tfvars --environment "$ENVIRONMENT" --unit dns --runtime "$runtime" "${destroy[@]}"
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.ENVIRONMENTS_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.ENVIRONMENTS_DNS_SERVICE_ACCOUNT }}
+
+      - name: Install Terraform
+        # Pinned: must match the other Terraform runs.
+        shell: bash
+        run: bash scripts/install_terraform.sh 1.17.1
+
+      - name: Tools
+        run: |
+          set -euo pipefail
+          # gcloud reads the state's Terraform version and a leftover lock
+          # (scripts/terraform_version_guard.sh, run_terraform_stage.sh), and
+          # the zones' record sets before a destroy.
+          command -v gcloud >/dev/null || { echo "::error::gcloud is not on this runner: add google-github-actions/setup-gcloud after the sign-in"; exit 1; }
+          terraform version
+          gcloud --version | head -1
+          python3 --version
+
+      # Refused here, before Terraform plans anything, unless force: a cluster
+      # file on the zone, or records in a zone this made other than its own NS
+      # and SOA. With force (and not a dry run) those records are deleted, as
+      # Cloud DNS deletes no zone that still holds any.
+      - name: Nothing depends on it
+        if: ${{ inputs.action == 'destroy' }}
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          PROJECT: ${{ steps.prepare.outputs.project }}
+          PUBLIC_ZONE: ${{ steps.prepare.outputs.public_zone_created == 'true' && steps.prepare.outputs.public_zone || '' }}
+          PRIVATE_ZONE: ${{ steps.prepare.outputs.private_zone_created == 'true' && steps.prepare.outputs.private_zone || '' }}
+          FORCE: ${{ inputs.force }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=()
+          zones=()
+          for zone in "$PUBLIC_ZONE" "$PRIVATE_ZONE"; do
+            [ -n "$zone" ] || continue
+            # A zone already gone has no records to lose.
+            gcloud dns managed-zones describe "$zone" --project "$PROJECT" >/dev/null 2>&1 || { echo "$zone: not there"; continue; }
+            gcloud dns record-sets list --zone "$zone" --project "$PROJECT" --format json > "$RUNNER_TEMP/$zone.records.json"
+            args+=(--record-sets "$RUNNER_TEMP/$zone.records.json")
+            zones+=("$zone")
+          done
+          [ "$FORCE" != true ] || args+=(--force)
+          python3 scripts/environment.py guard --environment "$ENVIRONMENT" --unit dns "${args[@]}"
+          if [ "$FORCE" = true ] && [ "$DRY_RUN" != true ]; then
+            for zone in "${zones[@]}"; do
+              while IFS=$'\t' read -r name type; do
+                [ -n "$name" ] || continue
+                echo "Deleting $name $type from $zone"
+                gcloud dns record-sets delete "$name" --type "$type" --zone "$zone" --project "$PROJECT" --quiet
+              done < <(python3 scripts/environment.py records --environment "$ENVIRONMENT" --record-sets "$RUNNER_TEMP/$zone.records.json")
+            done
+          fi
+
+      - name: terraform/environment/dns
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          PROJECT: ${{ steps.prepare.outputs.project }}
+          MODE: ${{ steps.inputs.outputs.mode }}
+          ACTION: ${{ inputs.action }}
+          FORCE: ${{ inputs.force }}
+          STAGE_DIR: terraform/environment/dns
+        run: |
+          set -euo pipefail
+          export STATE_KEY="environments/$ENVIRONMENT/dns"
+          if [ "$ACTION" = destroy ]; then
+            export PLAN_DESTROY=1
+          elif [ "$FORCE" != true ]; then
+            # An apply only adds and changes: a plan that would delete or
+            # replace anything is refused, listing what, before it is applied
+            # (scripts/plan_guard.py). Run again with force if it is meant.
+            export NO_DESTROY=1
+          fi
+          bash scripts/run_terraform_stage.sh environment-dns "$PROJECT" "$ENVIRONMENT" "$STATE_BUCKET" "$MODE" "$TFVARS"
+
+      - name: Record the zones
+        if: ${{ !inputs.dry_run }}
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTION: ${{ inputs.action }}
+          DNS_NAME: ${{ steps.prepare.outputs.dns_name }}
+          PUBLIC_CREATED: ${{ steps.prepare.outputs.public_zone_created }}
+        run: |
+          set -euo pipefail
+          if [ "$ACTION" = destroy ]; then
+            python3 scripts/environment.py record --environment "$ENVIRONMENT" --unit dns --destroyed
+            echo "Destroyed the DNS zones of $ENVIRONMENT. Remove the NS records for $DNS_NAME at the registrar or in the parent zone." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          outputs=build/create-cluster/environment-dns.outputs.json
+          python3 scripts/environment.py record --environment "$ENVIRONMENT" --unit dns --terraform-outputs "$outputs"
+          echo "DNS zones of $ENVIRONMENT recorded in environments/$ENVIRONMENT.outputs.json. Next: environment-cluster-file.yml." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PUBLIC_CREATED" = true ]; then
+            {
+              echo
+              echo "The public zone $DNS_NAME is served by these name servers:"
+              echo
+              python3 -c 'import json, sys; [print("    " + n) for n in json.load(open(sys.argv[1]))["public_name_servers"]["value"]]' "$outputs"
+              echo
+              echo "Add them as NS records for $DNS_NAME at the registrar or in the parent zone. This cannot be done from here, and until it is, nothing outside resolves the zone."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Made here, not earlier: an App token lasts an hour.
+      - name: Token for this repo
+        id: record_app
+        if: ${{ !inputs.dry_run }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GOM_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GOM_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      # As the create records a cluster: through a pull request squash-merged
+      # with retries (gitopsmanager/Auto-Commit-Squash-Merge), as the GitHub App.
+      - name: Commit the environment record
+        if: ${{ !inputs.dry_run }}
+        uses: gitopsmanager/Auto-Commit-Squash-Merge@v2
+        with:
+          token: ${{ steps.record_app.outputs.token }}
+          repo_owner: ${{ github.repository_owner }}
+          repo_name: ${{ github.event.repository.name }}
+          path: .
+          repo_path_rel: environments
+          cluster: ${{ inputs.environment }}
+          skip_if_unchanged: "true"
+          push_auth: token
+          commit_message: "Environment ${{ inputs.environment }}: dns ${{ inputs.action }} (run ${{ github.run_id }})"
+
+      # After a cancel, as in bootstrap-create-cluster.yml: Terraform has been
+      # asked to stop gracefully; this waits for it.
+      - name: Stop Terraform gracefully
+        if: cancelled()
+        timeout-minutes: 30
+        run: bash scripts/run_terraform_stage.sh --stop

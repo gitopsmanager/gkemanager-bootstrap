@@ -5,7 +5,9 @@
 Steps of bootstrap-create-cluster.yml (GKE) that are not Terraform.
 
     prepare    validate clusters/<name>.json, write the variables every stage
-               reads (build/create-cluster/create.auto.tfvars.json)
+               reads (build/create-cluster/create.auto.tfvars.json). The
+               file's optional dns_project replaces the workflow's
+               runtime.dns_project
     register   write clusters/<name>.outputs.json: what core-stack's install
                and arc-env-map read (cloud gcp, project, location, network)
 
@@ -30,8 +32,12 @@ RESOURCE_RE = re.compile(r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$")
 # lower-case letters, digits and dashes; anything else is refused, never rewritten.
 PREFIX_RE = re.compile(r"^[a-z0-9-]+$")
 
-SPEC_KEYS = {"name", "project", "location", "zone_prefix", "dns_zone", "kubernetes_version",
+SPEC_KEYS = {"name", "project", "location", "zone_prefix", "dns_zone", "dns_project", "kubernetes_version",
              "network", "node_pools", "global_namespaces"}
+# Optional: global_namespaces (default none), and dns_project, the Cloud DNS
+# zone's project (default the workflow's: the repository variable DNS_PROJECT,
+# else SECRETS_PROJECT).
+OPTIONAL_KEYS = {"global_namespaces", "dns_project"}
 NETWORK_KEYS = {"network", "subnetwork", "pods_range", "services_range", "master_cidr"}
 POOL_KEYS = {"machine_type", "count", "disk_size", "spot"}
 
@@ -64,7 +70,7 @@ def validate(spec):
     extra = set(spec) - SPEC_KEYS
     if extra:
         errors.append(f"unknown keys {sorted(extra)}")
-    for k in sorted(SPEC_KEYS - {"global_namespaces"} - set(spec)):
+    for k in sorted(SPEC_KEYS - OPTIONAL_KEYS - set(spec)):
         errors.append(f"missing {k}")
     if errors:
         return errors
@@ -80,6 +86,9 @@ def validate(spec):
         errors.append(f"zone_prefix: lower-case letters, digits and '-' only, got {spec['zone_prefix']!r}")
     if not str(spec["dns_zone"]).endswith(".") and "." not in str(spec["dns_zone"]):
         errors.append("dns_zone: a DNS name, e.g. gce-dev.client.example.com")
+    if "dns_project" in spec and not PROJECT_RE.match(str(spec["dns_project"])):
+        errors.append(f"dns_project: not a Google Cloud project ID: {spec['dns_project']!r} "
+                      "(the Cloud DNS zone's project; leave the key out for the repository's DNS_PROJECT)")
     net = spec["network"]
     if not isinstance(net, dict):
         errors.append("network must be an object")
@@ -135,6 +144,13 @@ def cmd_prepare(a):
             print(f"::error::clusters/{a.cluster}.json: {e}")
         sys.exit(1)
     runtime = json.loads(a.runtime)
+    # The zone's project, when the cluster file names it: instead of the
+    # workflow's (DNS_PROJECT). It reaches the stages as runtime.dns_project,
+    # where 3-platform grants external-dns its role; the cluster variable is
+    # as it was. Without the key nothing changes.
+    dns_project = spec.pop("dns_project", None)
+    if dns_project:
+        runtime["dns_project"] = dns_project
     spec.setdefault("global_namespaces", [])
     for pool in spec["node_pools"].values():
         pool.setdefault("spot", False)
