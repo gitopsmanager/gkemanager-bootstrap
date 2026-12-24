@@ -12,6 +12,11 @@ output "network" {
   value = var.cluster.network.network
 }
 
+output "network_project" {
+  description = "The network's project: the cluster's, or a Shared VPC host project."
+  value       = var.cluster.network.project
+}
+
 output "subnetwork" {
   value = var.cluster.network.subnetwork
 }

@@ -12,12 +12,26 @@ variable "cluster" {
     zone_prefix        = string
     dns_zone           = string
     kubernetes_version = string
+    # As scripts/create_cluster.py prepare fills it in. create true: the
+    # subnet and its pods range are made by stage 0-network, from the
+    # cluster's block (nodes_cidr, pods_cidr). create false: they exist.
+    # project is the network's (a Shared VPC host project; else the
+    # cluster's). services_range and master_cidr are empty unless the file
+    # names them: GKE then takes Services from its own managed range and the
+    # control plane's private address from the subnet.
     network = object({
+      create         = bool
+      project        = string
       network        = string
       subnetwork     = string
       pods_range     = string
       services_range = string
       master_cidr    = string
+      region         = string
+      block          = string
+      nodes_cidr     = string
+      pods_cidr      = string
+      services_cidr  = string
     })
     node_pools = map(object({
       machine_type = string

@@ -10,7 +10,8 @@
 #
 # The state holds the ACME account key and the certificate's private key, so it
 # is as sensitive as the certificate itself. setup.sh (ENVIRONMENTS=1) lets the
-# workflows' sign-in read and write the bucket under environments/ only.
+# certificate job's service account, and no other of the from-nothing
+# identities, read and write it: each environment's lets-encrypt/ folder only.
 #
 # The Google Cloud port of eksmanager-bootstrap's terraform/lets-encrypt: the
 # same certificate, the same secret shape, the same renewal rule.

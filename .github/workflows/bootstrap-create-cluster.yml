@@ -3,7 +3,12 @@
 # Create one GKE cluster from clusters/<cluster>.json, with Terraform. The GKE
 # counterpart of eksmanager-bootstrap's bootstrap-create-cluster.yml.
 #
-#   validate the cluster file
+#   write the cluster file from an environment, when there is none yet and
+#   `environment` is given (scripts/environment.py cluster-file: the next free
+#   block of the environment's range), and commit it
+#   -> validate the cluster file
+#   -> 0-network (the cluster's own subnet in the one network, on its block;
+#      nothing when the file names a subnet that exists)
 #   -> 1-cluster (the cluster, its node service account)
 #   -> identity-cnrm (Config Connector's own identity, terraform/cluster-identities/cnrm;
 #      also run on its own by bootstrap-cluster-identities.yml)
@@ -20,33 +25,43 @@
 # Safe to re-run: each stage is its own state, and a stage that is up to date
 # plans no changes. Two runs for the same cluster queue rather than race.
 #
-# Runs on GitOps Manager's long-job runner on Google Cloud (label gom-gcp-long:
-# a Cloud Run job execution, core-stack's terraform/runners-gcp) as that runner's
-# service account, which may create clusters in the cluster's project and
-# write secrets and IAM in the shared services project (the module's
-# role_bindings). The control plane is reached through its DNS-based endpoint,
-# which IAM guards. Elsewhere (e.g. GitHub's runners: CREATE_CLUSTER_RUNNER),
-# it signs in through Workload Identity Federation instead.
+# The cluster file. With `environment`, a cluster that has no file yet gets
+# one: its project, zone and network from the environment and the shared
+# services file, and a /19 of the environment's range no other cluster file
+# holds (nodes a /23, pods a /20: 16 nodes of 110 pods). It is committed
+# before anything is created, and is yours to edit afterwards: a file that
+# exists is never rewritten, so a re-run uses it as it is. file_only stops
+# there (write, commit, create nothing), to edit the file before the create.
+# Without `environment` the file must exist, written by hand
+# (clusters/example-gce-dev-gke1.json).
 #
-# Repository variables:
-#   CREATE_CLUSTER_RUNNER           optional: runs-on (default gom-gcp-long)
-#   GCP_WORKLOAD_IDENTITY_PROVIDER  optional: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>,
-#                                   to sign in through Workload Identity Federation rather than as the runner
-#   GCP_SERVICE_ACCOUNT             with it: the service account the run acts as
+# Runs on a runner on Google Cloud with the label gom-gcp-long, as that
+# runner's service account, which may create clusters in the cluster's
+# project, subnets in the network project, and write secrets and IAM in the
+# shared services project. That runner is the one shared services make (one
+# Cloud Run worker pool instance; setup.sh with RUNNER=1 makes its identity),
+# or GitOps Manager's long-job runner (the product's). The control plane is
+# reached through its DNS-based endpoint, which IAM guards.
+#
+# Settings (.github/actions/settings). They are read from Parameter Manager,
+# where setup.sh writes them (the parameter gom-bootstrap-settings in the
+# shared services project, which the runner names in GOM_SECRETS_PROJECT):
 #   CREATE_CLUSTER_STATE_BUCKET     the GCS bucket for the stages' state
 #   SECRETS_PROJECT                 the shared services project (Secret Manager)
 #   DNS_PROJECT                     optional: the Cloud DNS zone's project (default SECRETS_PROJECT);
 #                                   a cluster file's optional dns_project is used instead of it
-#   GOM_APP_CLIENT_ID               the GitHub App that commits the record (secret
-#                                   GOM_APP_PRIVATE_KEY); required
 #   CD_REPO                         owner/name of the CD repo
 #   CORE_STACK_REF                  the core-stack tag or commit Argo CD comes from
 #   CORE_STACK_REPO                 optional: owner/name of the core-stack repo (default
 #                                   gitopsmanager/core-stack, public); a private one is read
-#                                   as the GitHub App (GOM_APP_CLIENT_ID, secret
-#                                   GOM_APP_PRIVATE_KEY)
-#   TERRAFORM_VERSION                    optional: not used; the workflow installs Terraform 1.17.1
+#                                   as the GitHub App
 #   COST_LABEL_NAME, COST_LABEL_VALUE  optional: a cost label on everything
+#
+# The GitHub App that commits the cluster file and the record
+# (.github/actions/app-token) is read from Secret Manager: the secret
+# gom-record-github-app, which scripts/create-apps.sh stores.
+#
+# No GitHub variable or secret is read.
 name: bootstrap-create-cluster
 
 run-name: "Create GKE cluster ${{ inputs.cluster }}${{ inputs.dry_run && ' (plan only)' || '' }} -- ${{ inputs.requested_by || github.actor }}"
@@ -58,8 +73,20 @@ on:
         description: "Cluster name: clusters/<cluster>.json"
         required: true
         type: string
+      environment:
+        description: "Optional. When clusters/<cluster>.json does not exist: write it from environments/<environment>.json"
+        type: string
+        default: ""
+      kubernetes_version:
+        description: "Optional, for a file written here: major.minor (e.g. 1.36). Empty: one minor behind the newest in the region"
+        type: string
+        default: ""
+      file_only:
+        description: "Write and commit the cluster file, then stop: create nothing"
+        type: boolean
+        default: false
       dry_run:
-        description: "Validate the file and plan 1-cluster only; change nothing"
+        description: "Validate the file and plan 0-network and 1-cluster only; change nothing"
         type: boolean
         default: false
       requested_by:
@@ -69,76 +96,40 @@ on:
 
 permissions:
   contents: read
-  id-token: write    # Workload Identity Federation
 
 concurrency:
   group: create-cluster-${{ inputs.cluster }}
   cancel-in-progress: false
 
 env:
-  STATE_BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
   TFVARS: build/create-cluster/create.auto.tfvars.json
 
 jobs:
   create:
-    runs-on: ${{ vars.CREATE_CLUSTER_RUNNER || 'gom-gcp-long' }}
+    runs-on: gom-gcp-long
     timeout-minutes: 110
     steps:
       - name: Check out this repo
         uses: actions/checkout@v7
 
-      # The record at the end is committed as the GitHub App: fail now, not after
-      # the run has done its work.
-      - name: Check the GitHub App
-        if: ${{ !inputs.dry_run }}
-        env:
-          APP_ID: ${{ vars.GOM_APP_CLIENT_ID }}
-          APP_KEY: ${{ secrets.GOM_APP_PRIVATE_KEY }}
-        run: |
-          [ -n "$APP_ID" ] && [ -n "$APP_KEY" ] || { echo "::error::The GitHub App is required: repository variable GOM_APP_CLIENT_ID and secret GOM_APP_PRIVATE_KEY"; exit 1; }
+      - name: Settings
+        uses: ./.github/actions/settings
+        with:
+          require: CREATE_CLUSTER_STATE_BUCKET,SECRETS_PROJECT,CD_REPO,CORE_STACK_REF
 
       - name: Token for the core-stack repo
         id: core_stack_app
-        if: ${{ vars.CORE_STACK_REPO != '' && vars.CORE_STACK_REPO != 'gitopsmanager/core-stack' }}
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ vars.GOM_APP_CLIENT_ID }}
-          private-key: ${{ secrets.GOM_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
+        if: ${{ env.CORE_STACK_REPO != 'gitopsmanager/core-stack' }}
+        uses: ./.github/actions/app-token
 
       - name: Check out core-stack (Argo CD's chart)
         uses: actions/checkout@v7
         with:
-          repository: ${{ vars.CORE_STACK_REPO || 'gitopsmanager/core-stack' }}
-          ref: ${{ vars.CORE_STACK_REF }}
+          repository: ${{ env.CORE_STACK_REPO }}
+          ref: ${{ env.CORE_STACK_REF }}
           path: core-stack
           token: ${{ steps.core_stack_app.outputs.token || github.token }}
           persist-credentials: false
-
-      - name: Check the settings
-        id: settings
-        env:
-          WIP: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          SA: ${{ vars.GCP_SERVICE_ACCOUNT }}
-          BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
-          SECRETS_PROJECT: ${{ vars.SECRETS_PROJECT }}
-          CD_REPO: ${{ vars.CD_REPO }}
-          CORE_STACK_REF: ${{ vars.CORE_STACK_REF }}
-        run: |
-          for v in BUCKET SECRETS_PROJECT CD_REPO CORE_STACK_REF; do
-            [ -n "${!v:-}" ] || { echo "::error::Repository variable for $v is not set (see the top of this workflow)"; exit 1; }
-          done
-          if [ -n "$WIP" ] && [ -z "$SA" ]; then echo "::error::GCP_WORKLOAD_IDENTITY_PROVIDER needs GCP_SERVICE_ACCOUNT"; exit 1; fi
-          # The runner image has Terraform; GitHub's runners don't.
-          command -v terraform >/dev/null && echo "terraform=true" >> "$GITHUB_OUTPUT" || echo "terraform=false" >> "$GITHUB_OUTPUT"
-
-      # Elsewhere than our runner: Workload Identity Federation. On it, the
-      # runner's service account (gcloud reads it from the metadata server).
-      - uses: google-github-actions/auth@v3
-        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' }}
-        with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
       - name: Install Terraform
         # Pinned: must match the other Terraform runs.
@@ -157,15 +148,75 @@ jobs:
           helm version --short
           python3 --version
 
-      - name: Validate the cluster file
-        id: prepare
+      # A cluster with no file yet, and an environment to take it from. After
+      # the sign-in: the default Kubernetes version is asked of GKE.
+      - name: Write the cluster file
+        id: cluster_file
         env:
           CLUSTER: ${{ inputs.cluster }}
-          SECRETS_PROJECT: ${{ vars.SECRETS_PROJECT }}
-          DNS_PROJECT: ${{ vars.DNS_PROJECT || vars.SECRETS_PROJECT }}
-          CD_REPO: ${{ vars.CD_REPO }}
-          COST_LABEL_NAME: ${{ vars.COST_LABEL_NAME }}
-          COST_LABEL_VALUE: ${{ vars.COST_LABEL_VALUE }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          KUBERNETES_VERSION: ${{ inputs.kubernetes_version }}
+          FILE_ONLY: ${{ inputs.file_only }}
+        run: |
+          set -euo pipefail
+          [[ "$CLUSTER" =~ ^[a-z][a-z0-9-]{0,38}[a-z0-9]$ ]] || { echo "::error::Not a GKE cluster name: $CLUSTER"; exit 1; }
+          if [ -f "clusters/$CLUSTER.json" ]; then
+            echo "clusters/$CLUSTER.json exists: used as it is."
+            echo "written=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$ENVIRONMENT" ]; then
+            echo "::error::No clusters/$CLUSTER.json. Run again with environment (the file is then written from environments/<environment>.json), or write the file by hand (clusters/example-gce-dev-gke1.json)"
+            exit 1
+          fi
+          [[ "$ENVIRONMENT" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] || { echo "::error::Not an environment file name: $ENVIRONMENT (environments/<environment>.json)"; exit 1; }
+          python3 scripts/environment.py validate --environment "$ENVIRONMENT" > "$RUNNER_TEMP/environment.txt"
+          cat "$RUNNER_TEMP/environment.txt"
+          version="$KUBERNETES_VERSION"
+          if [ -z "$version" ]; then
+            # One minor behind the newest GKE offers in the environment's
+            # region (the newest itself when there is only one).
+            project=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["project"])' "environments/$ENVIRONMENT.json")
+            region=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["region"])' "environments/$ENVIRONMENT.json")
+            gcloud container get-server-config --project "$project" --location "$region" --format json > "$RUNNER_TEMP/server-config.json"
+            version=$(python3 -c 'import json, sys; minors = sorted({tuple(int(p) for p in v.split(".")[:2]) for v in json.load(open(sys.argv[1])).get("validMasterVersions", [])}, reverse=True); pick = minors[1] if len(minors) > 1 else minors[0]; print("%d.%d" % pick)' "$RUNNER_TEMP/server-config.json")
+            echo "Kubernetes $version: one minor behind the newest in $region."
+          fi
+          python3 scripts/environment.py cluster-file --environment "$ENVIRONMENT" --cluster "$CLUSTER" --kubernetes-version "$version"
+          echo "clusters/$CLUSTER.json:"
+          cat "clusters/$CLUSTER.json"
+          echo "written=true" >> "$GITHUB_OUTPUT"
+          echo "Wrote clusters/$CLUSTER.json from environment $ENVIRONMENT. It is yours to edit now." >> "$GITHUB_STEP_SUMMARY"
+          [ "$FILE_ONLY" != true ] || echo "file_only: nothing is created. Edit the file if you wish, then run again without file_only." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Token for this repo (the cluster file)
+        id: file_app
+        if: ${{ !inputs.dry_run && steps.cluster_file.outputs.written == 'true' }}
+        uses: ./.github/actions/app-token
+        with:
+          repositories: ${{ github.event.repository.name }}
+
+      # Committed before anything is created: the block it holds is then seen
+      # by the next create, and a failed create leaves the file to re-run with.
+      - name: Commit the cluster file
+        if: ${{ !inputs.dry_run && steps.cluster_file.outputs.written == 'true' }}
+        uses: gitopsmanager/Auto-Commit-Squash-Merge@v2
+        with:
+          token: ${{ steps.file_app.outputs.token }}
+          repo_owner: ${{ github.repository_owner }}
+          repo_name: ${{ github.event.repository.name }}
+          path: .
+          repo_path_rel: clusters
+          cluster: ${{ inputs.cluster }}
+          skip_if_unchanged: "true"
+          push_auth: token
+          commit_message: "Cluster file ${{ inputs.cluster }} for environment ${{ inputs.environment }} (run ${{ github.run_id }})"
+
+      - name: Validate the cluster file
+        id: prepare
+        if: ${{ !inputs.file_only }}
+        env:
+          CLUSTER: ${{ inputs.cluster }}
         run: |
           set -euo pipefail
           runtime=$(python3 -c 'import json, os; print(json.dumps({
@@ -179,30 +230,38 @@ jobs:
           python3 scripts/create_cluster.py prepare --cluster "$CLUSTER" --runtime "$runtime"
 
       - name: Argo CD chart dependencies
+        if: ${{ !inputs.file_only }}
         run: helm dependency build core-stack/components/argo-cd
 
+      # The cluster's own subnet, in the network's project. Makes nothing when
+      # the file names a subnet that exists (network.create false or absent).
+      - name: 0-network
+        if: ${{ !inputs.file_only }}
+        run: bash scripts/run_terraform_stage.sh 0-network "${{ steps.prepare.outputs.project }}" "${{ inputs.cluster }}" "$STATE_BUCKET" "${{ inputs.dry_run && 'plan' || 'apply' }}" "$TFVARS"
+
       - name: 1-cluster
+        if: ${{ !inputs.file_only }}
         run: bash scripts/run_terraform_stage.sh 1-cluster "${{ steps.prepare.outputs.project }}" "${{ inputs.cluster }}" "$STATE_BUCKET" "${{ inputs.dry_run && 'plan' || 'apply' }}" "$TFVARS"
 
       # Config Connector's identity: its own state, and never deleted or
       # replaced by a run (NO_DESTROY).
       - name: identity-cnrm
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && !inputs.file_only }}
         env:
           STAGE_DIR: terraform/cluster-identities/cnrm
           NO_DESTROY: "1"
         run: bash scripts/run_terraform_stage.sh identity-cnrm "${{ steps.prepare.outputs.project }}" "${{ inputs.cluster }}" "$STATE_BUCKET" apply "$TFVARS"
 
       - name: 2-nodepools
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && !inputs.file_only }}
         run: bash scripts/run_terraform_stage.sh 2-nodepools "${{ steps.prepare.outputs.project }}" "${{ inputs.cluster }}" "$STATE_BUCKET" apply "$TFVARS"
 
       - name: 3-platform
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && !inputs.file_only }}
         run: bash scripts/run_terraform_stage.sh 3-platform "${{ steps.prepare.outputs.project }}" "${{ inputs.cluster }}" "$STATE_BUCKET" apply "$TFVARS"
 
       - name: Record the cluster
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && !inputs.file_only }}
         run: |
           set -euo pipefail
           python3 scripts/create_cluster.py register --cluster "${{ inputs.cluster }}" \
@@ -212,19 +271,16 @@ jobs:
       # Made here, not earlier: an App token lasts an hour.
       - name: Token for this repo
         id: record_app
-        if: ${{ !inputs.dry_run }}
-        uses: actions/create-github-app-token@v3
+        if: ${{ !inputs.dry_run && !inputs.file_only }}
+        uses: ./.github/actions/app-token
         with:
-          client-id: ${{ vars.GOM_APP_CLIENT_ID }}
-          private-key: ${{ secrets.GOM_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
 
       # Through a pull request squash-merged with retries
       # (gitopsmanager/Auto-Commit-Squash-Merge): another run's record is
       # merged with, never overwritten. As the GitHub App.
       - name: Commit the cluster record
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && !inputs.file_only }}
         uses: gitopsmanager/Auto-Commit-Squash-Merge@v2
         with:
           token: ${{ steps.record_app.outputs.token }}

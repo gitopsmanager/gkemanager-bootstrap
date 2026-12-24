@@ -22,6 +22,17 @@
 #                           accounts and their IAM policies, conditioned to
 #                           gom-* accounts: gom-app-* it makes, gom-* shared
 #                           ones it links (never cnrm-* or gke-*)
+#
+# The two custom roles are the cluster project's, made once by setup.sh as the
+# operator (gomCnrmNodePools, gomCnrmAppAccounts): this unit only grants them,
+# so whoever runs it needs no right to make roles. Until 23 Dec 2026 it made a
+# pair per cluster (gomCnrmNodePools_<cluster>, gomCnrmAppAccounts_<cluster>).
+# For a cluster from before: run setup.sh again first (it makes the project's
+# two), then this unit. The old pair and its two grants are let go of here,
+# not deleted (the "removed" blocks below; the grants have new names for the
+# same reason, since a grant of another role is a replacement, and this unit
+# may replace nothing): delete the old pair by hand once the run has passed,
+# and its grants go with it.
 #   their grants            Project IAM Admin conditioned so it may add or
 #                           remove only the roles in grantable_roles (the
 #                           "fixed list"; core-stack tools/cd_identities_gcp.py
@@ -35,7 +46,10 @@ provider "google" {
 
 locals {
   workload_pool = "${var.cluster.project}.svc.id.goog"
-  role_suffix   = replace(var.cluster.name, "-", "_")
+
+  # Made by setup.sh in every cluster project.
+  nodepools_role    = "projects/${var.cluster.project}/roles/gomCnrmNodePools"
+  app_accounts_role = "projects/${var.cluster.project}/roles/gomCnrmAppAccounts"
 
   # The roles Config Connector may grant on the project, and no others.
   grantable_roles = [
@@ -59,25 +73,11 @@ resource "google_service_account_iam_member" "workload_identity" {
 }
 
 # ------------------------------------------------------------------ node pools
-resource "google_project_iam_custom_role" "nodepools" {
-  role_id     = "gomCnrmNodePools_${local.role_suffix}"
-  title       = "GitOps Manager node pools (${var.cluster.name})"
-  description = "Config Connector on ${var.cluster.name}: node pool calls only."
-  permissions = [
-    "container.clusters.get",
-    "container.nodePools.create",
-    "container.nodePools.delete",
-    "container.nodePools.get",
-    "container.nodePools.list",
-    "container.nodePools.update",
-    "container.operations.get",
-    "container.operations.list",
-  ]
-}
-
-resource "google_project_iam_member" "nodepools" {
+# The role (setup.sh): container.clusters.get, container.nodePools.create,
+# delete, get, list and update, container.operations.get and list.
+resource "google_project_iam_member" "nodepools_project_role" {
   project = var.cluster.project
-  role    = google_project_iam_custom_role.nodepools.id
+  role    = local.nodepools_role
   member  = "serviceAccount:${google_service_account.cnrm.email}"
 }
 
@@ -94,26 +94,14 @@ resource "google_service_account_iam_member" "act_as_nodes" {
 }
 
 # ---------------------------------------------------------- workload identities
-resource "google_project_iam_custom_role" "app_accounts" {
-  role_id     = "gomCnrmAppAccounts_${local.role_suffix}"
-  title       = "GitOps Manager workload identities (${var.cluster.name})"
-  description = "Config Connector on ${var.cluster.name}: gom-* service accounts and their IAM policies."
-  permissions = [
-    "iam.serviceAccounts.create",
-    "iam.serviceAccounts.delete",
-    "iam.serviceAccounts.get",
-    "iam.serviceAccounts.list",
-    "iam.serviceAccounts.update",
-    "iam.serviceAccounts.getIamPolicy",
-    "iam.serviceAccounts.setIamPolicy",
-  ]
-}
-
+# The role (setup.sh): iam.serviceAccounts.create, delete, get, list, update,
+# getIamPolicy and setIamPolicy.
+#
 # Creating names the project; everything else names the service account,
 # which must be gom-*.
-resource "google_project_iam_member" "app_accounts" {
+resource "google_project_iam_member" "app_accounts_project_role" {
   project = var.cluster.project
-  role    = google_project_iam_custom_role.app_accounts.id
+  role    = local.app_accounts_role
   member  = "serviceAccount:${google_service_account.cnrm.email}"
   condition {
     title       = "gom service accounts only"
@@ -131,5 +119,43 @@ resource "google_project_iam_member" "grants" {
     title       = "fixed list of roles"
     description = "Config Connector may grant and revoke only these roles on the project."
     expression  = "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly([${join(", ", [for r in local.grantable_roles : "'${r}'"])}])"
+  }
+}
+
+# ------------------------------------------------- the roles from before
+# A state from before 23 Dec 2026 holds a pair of custom roles of the
+# cluster's own, and their two grants. They are let go of, not deleted:
+# nothing here may delete (NO_DESTROY), and whoever runs this need not be able
+# to. Delete the roles by hand afterwards: gomCnrmNodePools_<cluster>,
+# gomCnrmAppAccounts_<cluster> (the cluster's name with _ for -).
+removed {
+  from = google_project_iam_custom_role.nodepools
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_project_iam_custom_role.app_accounts
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_project_iam_member.nodepools
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_project_iam_member.app_accounts
+
+  lifecycle {
+    destroy = false
   }
 }

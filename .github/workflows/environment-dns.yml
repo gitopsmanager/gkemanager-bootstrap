@@ -1,9 +1,10 @@
 # Copyright (c) 2026 GitOps Manager, S.L.
 # SPDX-License-Identifier: Apache-2.0
 # An environment's Cloud DNS zones, from nothing: <name>.gcp.<domain>, public
-# and private with the same name, the private one attached to the environment's
-# network (terraform/environment/dns), as environments/<environment>.json asks
-# for them. Opt-in: the create (bootstrap-create-cluster.yml) still takes zones
+# and private with the same name, the private one attached to the one network
+# that shared-services/shared-services.json describes
+# (terraform/environment/dns), as environments/<environment>.json asks for
+# them. Opt-in: the create (bootstrap-create-cluster.yml) still takes zones
 # that exist already, and this is one way to have them.
 #
 #   validate the environment file (every switch and what it depends on)
@@ -19,10 +20,15 @@
 # Each switch in the file that is off makes nothing: a zone with create false
 # is only recorded when the file names an existing one.
 #
-# Order. Create: environment-network.yml first (a private zone made here is
-# attached to the network, which must be recorded), then this, then
-# environment-cluster-file.yml. Tear down in reverse: the clusters, then this,
-# then environment-network.yml.
+# Order. Create: shared services first (a private zone made here is
+# attached to the network, which must exist), then this, then
+# bootstrap-create-cluster.yml with the environment. Tear down in reverse: the
+# clusters, then this, then shared services.
+#
+# The private zone is attached to the network, so the runner on the shared
+# services subnet resolves the environment's names, and so does the network's
+# inbound resolver (shared services, resolver.create): a DNS server outside
+# Google Cloud forwards the zone there (the README, "DNS").
 #
 # `environment` is the file's name without .json; it also names the state and
 # the record. `name` inside the file names the zones.
@@ -38,19 +44,16 @@
 #
 # Safe to re-run: an apply that is up to date plans no changes, and a destroy
 # of what is gone has nothing to do. dry_run plans (the apply, or the destroy)
-# and changes nothing. Two runs for the same environment, this workflow's or
-# environment-network.yml's, queue rather than race.
+# and changes nothing. Two runs for the same environment queue rather than
+# race.
 #
-# Runs on GitHub's own runner, as environment-network.yml does (its header has
-# the why), and signs in as a service account of its own
-# (gom-environment-dns): only this workflow file on the main branch may act as
-# it, and it may manage Cloud DNS in the environment projects and read and
-# write the state under environments/<environment>/dns/, nothing else.
-#
-# Repository variables: environment-network.yml's provider, bucket and App, and
-#   ENVIRONMENTS_DNS_SERVICE_ACCOUNT    the service account the run acts as
-#                                       (setup.sh with ENVIRONMENTS=1 prints it)
-#   COST_LABEL_NAME, COST_LABEL_VALUE   optional: a cost label on the zones
+# Runs on the runner in Google Cloud (gom-gcp-long), as the runner's own
+# identity, which setup.sh with RUNNER=1 gives Cloud DNS in the environment
+# projects and the right to attach a zone to the network. Settings come from
+# Parameter Manager (.github/actions/settings; setup.sh writes them): the
+# state bucket and the optional cost label. The record is committed as the
+# GitHub App in Secret Manager (gom-record-github-app, which
+# scripts/create-apps.sh stores). No GitHub variable or secret is needed.
 name: environment-dns
 
 run-name: "Environment ${{ inputs.environment }}: dns ${{ inputs.action }}${{ inputs.dry_run && ' (plan only)' || '' }} -- ${{ github.actor }}"
@@ -85,19 +88,17 @@ on:
 
 permissions:
   contents: read
-  id-token: write    # Workload Identity Federation
 
 concurrency:
   group: environment-${{ inputs.environment }}
   cancel-in-progress: false
 
 env:
-  STATE_BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
   TFVARS: build/environment/dns.auto.tfvars.json
 
 jobs:
   dns:
-    runs-on: ubuntu-24.04
+    runs-on: gom-gcp-long
     timeout-minutes: 45
     steps:
       - name: Check out this repo
@@ -126,36 +127,19 @@ jobs:
           mode=apply; [ "$DRY_RUN" != true ] || mode=plan
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
-      # The record at the end is committed as the GitHub App: fail now, not after
-      # the run has done its work.
-      - name: Check the GitHub App
-        if: ${{ !inputs.dry_run }}
-        env:
-          APP_ID: ${{ vars.GOM_APP_CLIENT_ID }}
-          APP_KEY: ${{ secrets.GOM_APP_PRIVATE_KEY }}
-        run: |
-          [ -n "$APP_ID" ] && [ -n "$APP_KEY" ] || { echo "::error::The GitHub App is required: repository variable GOM_APP_CLIENT_ID and secret GOM_APP_PRIVATE_KEY"; exit 1; }
+      - name: Settings
+        uses: ./.github/actions/settings
+        with:
+          require: CREATE_CLUSTER_STATE_BUCKET
 
-      - name: Check the settings
-        env:
-          WIP: ${{ vars.ENVIRONMENTS_WORKLOAD_IDENTITY_PROVIDER }}
-          SA: ${{ vars.ENVIRONMENTS_DNS_SERVICE_ACCOUNT }}
-          BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
-        run: |
-          set -euo pipefail
-          [ -n "$BUCKET" ] || { echo "::error::Repository variable CREATE_CLUSTER_STATE_BUCKET is not set (see the top of environment-network.yml)"; exit 1; }
-          [ -n "$WIP" ] && [ -n "$SA" ] || { echo "::error::Repository variables ENVIRONMENTS_WORKLOAD_IDENTITY_PROVIDER and ENVIRONMENTS_DNS_SERVICE_ACCOUNT are not set: run setup.sh with ENVIRONMENTS=1, which makes the sign-ins and prints them"; exit 1; }
-
-      # Before the sign-in and before anything is created: the file, every
-      # switch, and what each depends on (a private zone needs the network,
-      # made and recorded by environment-network.yml, or named).
+      # Before anything is created: the file, every
+      # switch, and what each depends on (a private zone needs the network
+      # the shared services file describes).
       - name: Validate the environment file
         id: prepare
         env:
           ENVIRONMENT: ${{ inputs.environment }}
           ACTION: ${{ inputs.action }}
-          COST_LABEL_NAME: ${{ vars.COST_LABEL_NAME }}
-          COST_LABEL_VALUE: ${{ vars.COST_LABEL_VALUE }}
         run: |
           set -euo pipefail
           python3 scripts/environment.py validate --environment "$ENVIRONMENT"
@@ -166,11 +150,6 @@ jobs:
           destroy=()
           [ "$ACTION" != destroy ] || destroy=(--destroy)
           python3 scripts/environment.py tfvars --environment "$ENVIRONMENT" --unit dns --runtime "$runtime" "${destroy[@]}"
-
-      - uses: google-github-actions/auth@v3
-        with:
-          workload_identity_provider: ${{ vars.ENVIRONMENTS_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.ENVIRONMENTS_DNS_SERVICE_ACCOUNT }}
 
       - name: Install Terraform
         # Pinned: must match the other Terraform runs.
@@ -183,7 +162,7 @@ jobs:
           # gcloud reads the state's Terraform version and a leftover lock
           # (scripts/terraform_version_guard.sh, run_terraform_stage.sh), and
           # the zones' record sets before a destroy.
-          command -v gcloud >/dev/null || { echo "::error::gcloud is not on this runner: add google-github-actions/setup-gcloud after the sign-in"; exit 1; }
+          command -v gcloud >/dev/null || { echo "::error::gcloud is not on this runner"; exit 1; }
           terraform version
           gcloud --version | head -1
           python3 --version
@@ -262,7 +241,7 @@ jobs:
           fi
           outputs=build/create-cluster/environment-dns.outputs.json
           python3 scripts/environment.py record --environment "$ENVIRONMENT" --unit dns --terraform-outputs "$outputs"
-          echo "DNS zones of $ENVIRONMENT recorded in environments/$ENVIRONMENT.outputs.json. Next: environment-cluster-file.yml." >> "$GITHUB_STEP_SUMMARY"
+          echo "DNS zones of $ENVIRONMENT recorded in environments/$ENVIRONMENT.outputs.json. Next: bootstrap-create-cluster.yml with environment $ENVIRONMENT." >> "$GITHUB_STEP_SUMMARY"
           if [ "$PUBLIC_CREATED" = true ]; then
             {
               echo
@@ -278,11 +257,8 @@ jobs:
       - name: Token for this repo
         id: record_app
         if: ${{ !inputs.dry_run }}
-        uses: actions/create-github-app-token@v3
+        uses: ./.github/actions/app-token
         with:
-          client-id: ${{ vars.GOM_APP_CLIENT_ID }}
-          private-key: ${{ secrets.GOM_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
 
       # As the create records a cluster: through a pull request squash-merged

@@ -36,19 +36,17 @@ on:
 
 permissions:
   contents: read
-  id-token: write    # Workload Identity Federation
 
 concurrency:
   group: create-cluster-${{ inputs.cluster }}
   cancel-in-progress: false
 
 env:
-  STATE_BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
   TFVARS: build/create-cluster/create.auto.tfvars.json
 
 jobs:
   handover:
-    runs-on: ${{ vars.CREATE_CLUSTER_RUNNER || 'gom-gcp-long' }}
+    runs-on: gom-gcp-long
     timeout-minutes: 60
     steps:
       - name: Check out this repo
@@ -64,11 +62,10 @@ jobs:
           [ -f "clusters/$CLUSTER.json" ] || { echo "::error::No clusters/$CLUSTER.json: only a cluster made by bootstrap-create-cluster.yml has a bootstrap pool"; exit 1; }
           command -v terraform >/dev/null && echo "terraform=true" >> "$GITHUB_OUTPUT" || echo "terraform=false" >> "$GITHUB_OUTPUT"
 
-      - uses: google-github-actions/auth@v3
-        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' }}
+      - name: Settings
+        uses: ./.github/actions/settings
         with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          require: CREATE_CLUSTER_STATE_BUCKET,SECRETS_PROJECT,CD_REPO
 
       - name: Install Terraform
         # Pinned: must match the other Terraform runs.
@@ -80,11 +77,6 @@ jobs:
         id: prepare
         env:
           CLUSTER: ${{ inputs.cluster }}
-          SECRETS_PROJECT: ${{ vars.SECRETS_PROJECT }}
-          DNS_PROJECT: ${{ vars.DNS_PROJECT || vars.SECRETS_PROJECT }}
-          CD_REPO: ${{ vars.CD_REPO }}
-          COST_LABEL_NAME: ${{ vars.COST_LABEL_NAME }}
-          COST_LABEL_VALUE: ${{ vars.COST_LABEL_VALUE }}
         run: |
           set -euo pipefail
           runtime=$(python3 -c 'import json, os; print(json.dumps({

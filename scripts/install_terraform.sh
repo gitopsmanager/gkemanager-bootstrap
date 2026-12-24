@@ -47,7 +47,13 @@ curl -fsSL -o "${work}/SHA256SUMS" "${base}/terraform_${version}_SHA256SUMS"
 ( cd "$work" && grep " ${zip}\$" SHA256SUMS | sha256sum -c - )
 
 mkdir -p "$bin"
-unzip -oq "${work}/${zip}" terraform -d "$bin"
+if command -v unzip >/dev/null 2>&1; then
+  unzip -oq "${work}/${zip}" terraform -d "$bin"
+else
+  # An image without unzip (Google's Cloud SDK image, in Cloud Build).
+  python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract("terraform", sys.argv[2])' "${work}/${zip}" "$bin"
+  chmod +x "${bin}/terraform"
+fi
 rm -rf "$work"
 
 if [ -n "${GITHUB_PATH:-}" ]; then

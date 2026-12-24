@@ -22,7 +22,7 @@
 # a replacement.
 #
 # The cluster is read from clusters/<cluster>.json, as the create reads it.
-# Repository variables: bootstrap-create-cluster.yml's.
+# Settings: bootstrap-create-cluster.yml's (its header says where they are read from).
 name: bootstrap-cluster-identities
 
 run-name: "Cluster identity ${{ inputs.identity }} (${{ inputs.mode }}) for ${{ inputs.cluster }}${{ inputs.dry_run && ' (plan only)' || '' }} -- ${{ inputs.requested_by || github.actor }} [${{ inputs.plan_step }}]"
@@ -62,48 +62,36 @@ on:
 
 permissions:
   contents: read
-  id-token: write    # Workload Identity Federation
 
 concurrency:
   group: create-cluster-${{ inputs.cluster }}
   cancel-in-progress: false
 
 env:
-  STATE_BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
   TFVARS: build/create-cluster/create.auto.tfvars.json
 
 jobs:
   identity:
-    runs-on: ${{ vars.CREATE_CLUSTER_RUNNER || 'gom-gcp-long' }}
+    runs-on: gom-gcp-long
     timeout-minutes: 30
     steps:
       - name: Check out this repo
         uses: actions/checkout@v7
 
-      - name: Check the settings
+      - name: Check the inputs
         id: settings
         env:
-          WIP: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          SA: ${{ vars.GCP_SERVICE_ACCOUNT }}
-          BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
-          SECRETS_PROJECT: ${{ vars.SECRETS_PROJECT }}
-          CD_REPO: ${{ vars.CD_REPO }}
           CLUSTER: ${{ inputs.cluster }}
         run: |
           set -euo pipefail
-          for v in BUCKET SECRETS_PROJECT CD_REPO; do
-            [ -n "${!v:-}" ] || { echo "::error::Repository variable for $v is not set (see the top of bootstrap-create-cluster.yml)"; exit 1; }
-          done
-          if [ -n "$WIP" ] && [ -z "$SA" ]; then echo "::error::GCP_WORKLOAD_IDENTITY_PROVIDER needs GCP_SERVICE_ACCOUNT"; exit 1; fi
           [[ "$CLUSTER" =~ ^[a-z][a-z0-9-]{0,38}[a-z0-9]$ ]] || { echo "::error::Not a GKE cluster name: $CLUSTER"; exit 1; }
           [ -f "clusters/$CLUSTER.json" ] || { echo "::error::No clusters/$CLUSTER.json: GKE clusters are made by bootstrap-create-cluster.yml"; exit 1; }
           command -v terraform >/dev/null && echo "terraform=true" >> "$GITHUB_OUTPUT" || echo "terraform=false" >> "$GITHUB_OUTPUT"
 
-      - uses: google-github-actions/auth@v3
-        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' }}
+      - name: Settings
+        uses: ./.github/actions/settings
         with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          require: CREATE_CLUSTER_STATE_BUCKET,SECRETS_PROJECT,CD_REPO
 
       - name: Install Terraform
         # Pinned: must match the other Terraform runs.
@@ -114,11 +102,6 @@ jobs:
         id: prepare
         env:
           CLUSTER: ${{ inputs.cluster }}
-          SECRETS_PROJECT: ${{ vars.SECRETS_PROJECT }}
-          DNS_PROJECT: ${{ vars.DNS_PROJECT || vars.SECRETS_PROJECT }}
-          CD_REPO: ${{ vars.CD_REPO }}
-          COST_LABEL_NAME: ${{ vars.COST_LABEL_NAME }}
-          COST_LABEL_VALUE: ${{ vars.COST_LABEL_VALUE }}
         run: |
           set -euo pipefail
           runtime=$(python3 -c 'import json, os; print(json.dumps({

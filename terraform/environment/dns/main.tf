@@ -8,10 +8,14 @@
 #                         added at the registrar or in the parent zone, by
 #                         hand: nothing here can do that. Let's Encrypt's
 #                         DNS-01 challenge is written here
-#   private_zone.create   the private zone, visible from the environment's
-#                         network (made by the network unit, or the existing
-#                         one the file names). external-dns writes the
-#                         clusters' records here
+#   private_zone.create   the private zone, visible from the one network
+#                         (the shared services file's: made by
+#                         terraform/shared-services, or the existing one it
+#                         names), which may be in another project. So the
+#                         runner on the shared services subnet resolves every
+#                         environment's names, and so does the network's
+#                         inbound resolver. external-dns writes the clusters'
+#                         records here
 #
 # Each switch off makes nothing; an existing zone the file names is only
 # recorded, never read or changed.
@@ -22,11 +26,11 @@
 # grants"): external-dns gets roles/dns.admin on the zone's project when its
 # cluster is created, and there is no Google service account to make first.
 #
-# Inbound forwarding (a private resolver for on-premises networks) is not
-# built.
+# Inbound forwarding (the door for DNS servers outside Google Cloud) is the
+# network's, not a zone's: terraform/shared-services, resolver.create.
 #
-# Its own state, apart from the network unit's and every cluster's. Destroy
-# order: clusters, then this, then the network. A zone that still holds
+# Its own state, apart from shared services' and every cluster's. Destroy
+# order: clusters, then this, then shared services. A zone that still holds
 # records other than its own NS and SOA is not deleted by Terraform, and
 # environment-dns.yml refuses before trying.
 # -----------------------------------------------------------------------------
@@ -69,7 +73,11 @@ resource "google_dns_managed_zone" "private" {
 
   private_visibility_config {
     networks {
-      network_url = "projects/${var.environment.project}/global/networks/${var.environment.network}"
+      # The network's own project: with Shared VPC, not the environment's.
+      # Attaching a zone to a network in another project needs
+      # dns.networks.bindPrivateDNSZone there (setup.sh gives this workflow's
+      # service account roles/dns.admin on the network project).
+      network_url = "projects/${var.environment.network_project}/global/networks/${var.environment.network}"
     }
   }
 }

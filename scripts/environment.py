@@ -2,33 +2,57 @@
 # Copyright (c) 2026 GitOps Manager, S.L.
 # SPDX-License-Identifier: Apache-2.0
 """
-Steps of the environment workflows (environment-network.yml, environment-dns.yml,
-environment-cluster-file.yml) that are not Terraform.
+Steps of shared services (scripts/shared-services.sh and the build it starts),
+of the environment workflows (environment-dns.yml, lets-encrypt.yml) and of
+the create's first step (bootstrap-create-cluster.yml) that are not Terraform.
 
-    validate      check environments/<env>.json, dependencies included, before
-                  anything is created
-    tfvars        validate, then write the variables one unit reads
-                  (build/environment/<unit>.auto.tfvars.json)
+Shared services, one file (shared-services/shared-services.json):
+
+    shared-validate  check the file, and every environment file against it
+    shared-tfvars    validate, then write the variables terraform/shared-services
+                     reads (build/environment/shared-services.auto.tfvars.json)
+    shared-guard     before a destroy: refuse when a cluster file is on the
+                     network or an environment's private zone is attached to it
+    shared-record    write shared-services/shared-services.outputs.json from
+                     Terraform's outputs (and the resolver's addresses), or
+                     remove it after a destroy
+
+An environment, one file each (environments/<environment>.json):
+
+    validate      check the file, against the shared services file too
+    tfvars        validate, then write the variables the dns unit reads
+                  (build/environment/dns.auto.tfvars.json)
     guard         before a destroy: refuse when something still depends on the
-                  unit (a clusters/*.json on the network or the zone, DNS still
-                  recorded on the network, records left in a zone)
+                  zones (a clusters/*.json on the zone, records left in a zone)
     records       list a zone's record sets other than its own NS and SOA
                   (what a forced destroy deletes first)
-    record        write the unit's section of environments/<env>.outputs.json
+    record        write the dns section of environments/<env>.outputs.json
                   from Terraform's outputs, or take it out after a destroy
-    cluster-file  write clusters/<cluster>.json from the environment's recorded
-                  outputs and a few inputs; checked with the create's own
-                  validation (scripts/create_cluster.py)
+    cluster-file  write clusters/<cluster>.json for a new cluster of the
+                  environment: the next free block of the environment's
+                  range, the network's names, the pools; checked with the
+                  create's own validation (scripts/create_cluster.py)
     lets-encrypt-tfvars
                   the variables terraform/lets-encrypt reads for the
                   environment's public zone (lets-encrypt.yml)
 
-An environment is one file: the network, its NAT and the two Cloud DNS zones
-(<name>.gcp.<domain>, public and private) that the clusters of that environment
-share. Every piece has `create`: true makes it here, false names the existing
-one instead (or none). --environment is the file's stem (environments/<stem>.json),
-which also keys the state and the record; `name` inside the file names the
-resources and the zone, and need not be the stem. Standard library only.
+The layout. There is ONE network, described by the shared services file: the
+VPC, the shared services subnet (where the runner is), one Cloud NAT, and the
+inbound DNS addresses (the resolver). It may sit in a network project of its
+own, shared out to the other projects (Shared VPC), or in the shared services
+project (network_project left out: one project for everything works too).
+
+An environment is a project, a range of that network (network.cidr) and two
+Cloud DNS zones (<name>.gcp.<domain>, public and private). It makes no network
+of its own. Each cluster of the environment takes the next free /19 block of
+the range: a subnet for its nodes and a secondary range for its pods, made by
+the create (terraform/create-cluster/0-network).
+
+Every piece that is made has `create`: true makes it here, false names the
+existing one instead (or none). --environment is the file's stem
+(environments/<stem>.json), which also keys the state and the record; `name`
+inside the file names the resources and the zone, and need not be the stem.
+Standard library only.
 """
 import argparse
 import glob
@@ -52,16 +76,46 @@ PROJECT_RE = create_cluster.PROJECT_RE
 REGION_RE = re.compile(r"^[a-z]+-[a-z]+[0-9]$")
 RESOURCE_RE = create_cluster.RESOURCE_RE
 
-SPEC_KEYS = {"name", "domain", "project", "region", "network", "nat", "dns"}
-NETWORK_CREATE_KEYS = {"create", "cidr"}
-NETWORK_EXISTING_KEYS = {"create", "network", "subnetwork", "pods_range", "services_range"}
-NETWORK_NAMES = ("network", "subnetwork", "pods_range", "services_range")
-NAT_KEYS = {"create"}
+SPEC_KEYS = {"name", "domain", "project", "region", "network", "dns"}
+# network is optional: an environment whose clusters all name subnets that
+# exist already has no range of its own.
+OPTIONAL_KEYS = {"network"}
+ENV_NETWORK_KEYS = {"cidr"}
 DNS_KEYS = {"public_zone", "private_zone"}
 ZONE_CREATE_KEYS = {"create"}
 ZONE_EXISTING_KEYS = {"create", "managed_zone", "project"}
 
-UNITS = ("network", "dns")
+# The shared services file.
+SHARED_KEYS = {"name", "project", "network_project", "region", "network", "nat", "resolver", "runner",
+               "lets_encrypt"}
+SHARED_OPTIONAL_KEYS = {"network_project", "lets_encrypt"}
+# The certificate job: a switch and, optionally, when it runs by itself.
+LETS_ENCRYPT_KEYS = {"create", "schedule"}
+LETS_ENCRYPT_SCHEDULE = "17 3 * * 1"  # Mondays 03:17 UTC, as on Azure
+CRON_RE = re.compile(r"^(\S+\s+){4}\S+$")
+SHARED_NETWORK_CREATE_KEYS = {"create", "range", "cidr"}
+SHARED_NETWORK_EXISTING_KEYS = {"create", "range", "network", "subnetwork"}
+SWITCH_KEYS = {"create"}
+RUNNER_KEYS = {"create", "github_org", "labels", "cpu", "memory"}
+ORG_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+RUNNER_LABELS = ["gom-gcp-long", "gom-gcp-adhoc"]
+# The runner's GitHub App, as scripts/create-apps.sh stores it in the shared
+# services project's Secret Manager.
+RUNNER_APP_SECRET = "gom-runner-github-app"
+
+# A cluster's block of its environment's range, and what is cut from it: the
+# nodes' subnet (the first /23, about 500 addresses) and the pods' secondary
+# range (the upper half, a /20: every node takes a /24 of it for up to 110
+# pods, so 16 nodes). The rest of the block stays free.
+BLOCK_PREFIX = 19
+NODES_PREFIX = 23
+PODS_PREFIX = 20
+SERVICES_PREFIX = 22
+
+UNITS = ("dns",)
+SHARED_DIR = "shared-services"
+SHARED_STEM = "shared-services"
 
 
 def fail(msg):
@@ -100,18 +154,25 @@ def dns_name(spec):
     return f"{spec['name']}.gcp.{spec['domain']}"
 
 
-def network_names(spec):
-    """The network the environment's clusters use: the one made here (named
-    after the environment) or the existing one the file names. None when the
-    file names no network at all."""
-    net = spec["network"]
+def shared_network(shared):
+    """The one network, as the shared services file describes it: its project,
+    its name and the shared services subnet. Made by the shared services unit
+    (named after the file's name) or the existing ones the file names."""
+    net = shared["network"]
+    project = shared.get("network_project") or shared["project"]
     if net["create"]:
-        n = spec["name"]
-        return {"network": f"{n}-vpc", "subnetwork": f"{n}-gke",
-                "pods_range": f"{n}-gke-pods", "services_range": f"{n}-gke-services"}
-    if all(net.get(k) for k in NETWORK_NAMES):
-        return {k: net[k] for k in NETWORK_NAMES}
-    return None
+        n = shared["name"]
+        return {"project": project, "network": f"{n}-vpc", "subnetwork": f"{n}-shared-services"}
+    return {"project": project, "network": net["network"], "subnetwork": net["subnetwork"]}
+
+
+def _network(value):
+    """An IPv4 network, or None."""
+    try:
+        n = ipaddress.ip_network(str(value))
+    except ValueError:
+        return None
+    return n if n.version == 4 else None
 
 
 def zone_names(spec):
@@ -141,16 +202,119 @@ def _is_bool(obj, key):
     return isinstance(obj, dict) and isinstance(obj.get(key), bool)
 
 
-def validate(spec):
-    """Every problem in the file, dependencies between the pieces included.
+def validate_shared(shared):
+    """Every problem in the shared services file. An empty list means it is
+    safe to start."""
+    errors = []
+    if not isinstance(shared, dict):
+        return ["must be a JSON object"]
+    extra = set(shared) - SHARED_KEYS
+    if extra:
+        errors.append(f"unknown keys {sorted(extra)}")
+    for k in sorted(SHARED_KEYS - SHARED_OPTIONAL_KEYS - set(shared)):
+        errors.append(f"missing {k}")
+    if errors:
+        return errors
+
+    if not NAME_RE.match(str(shared["name"])):
+        errors.append("name: lower-case letters, digits and '-', 1-20 characters, starting with a letter "
+                      "(it prefixes the network, the NAT and the runner)")
+    for k in ("project", "network_project"):
+        if k in shared and not PROJECT_RE.match(str(shared[k])):
+            errors.append(f"{k}: not a Google Cloud project ID: {shared[k]!r}")
+    if not REGION_RE.match(str(shared["region"])):
+        errors.append(f"region: a region, e.g. europe-west1, got {shared['region']!r}")
+
+    net = shared["network"]
+    if not _is_bool(net, "create"):
+        errors.append("network: an object with create true or false")
+    else:
+        rng = _network(net.get("range")) if "range" in net else None
+        if "range" in net and (rng is None or not rng.is_private or rng.prefixlen > 16):
+            errors.append("network.range: a private IPv4 range of a /16 or larger, e.g. 10.80.0.0/12 (shared "
+                          "services and every environment take their ranges from it)")
+            rng = None
+        if net["create"]:
+            extra = set(net) - SHARED_NETWORK_CREATE_KEYS
+            if extra:
+                errors.append(f"network: unknown keys {sorted(extra)} (with create true: range and cidr; the names "
+                              "are for an existing network, with create false)")
+            if "range" not in net:
+                errors.append("network.range: required with create true, e.g. 10.80.0.0/12")
+            cidr = _network(net.get("cidr"))
+            if cidr is None or not cidr.is_private or not 20 <= cidr.prefixlen <= 26:
+                errors.append("network.cidr: required with create true: the shared services subnet, a private IPv4 "
+                              "range between a /20 and a /26, e.g. 10.80.0.0/24")
+            elif rng is not None and not cidr.subnet_of(rng):
+                errors.append(f"network.cidr {cidr} is not inside network.range {rng}")
+        else:
+            extra = set(net) - SHARED_NETWORK_EXISTING_KEYS
+            if extra:
+                errors.append(f"network: unknown keys {sorted(extra)} (with create false: network and subnetwork, "
+                              "the existing VPC and the subnet in the region for shared services; range is optional)")
+            for k in ("network", "subnetwork"):
+                if not RESOURCE_RE.match(str(net.get(k, ""))):
+                    errors.append(f"network.{k}: required with create false: the existing "
+                                  f"{'VPC' if k == 'network' else 'subnet for shared services'}'s name")
+
+    for k in ("nat", "resolver"):
+        if not _is_bool(shared[k], "create"):
+            errors.append(f"{k}: an object with create true or false")
+        elif set(shared[k]) - SWITCH_KEYS:
+            errors.append(f"{k}: unknown keys {sorted(set(shared[k]) - SWITCH_KEYS)}")
+
+    runner = shared["runner"]
+    if not _is_bool(runner, "create"):
+        errors.append("runner: an object with create true or false")
+    else:
+        extra = set(runner) - RUNNER_KEYS
+        if extra:
+            errors.append(f"runner: unknown keys {sorted(extra)}")
+        if runner["create"] and not ORG_RE.match(str(runner.get("github_org", ""))):
+            errors.append("runner.github_org: required with create true: the GitHub organization the runner "
+                          "registers in (the one that owns this repository)")
+        labels = runner.get("labels", RUNNER_LABELS)
+        if not isinstance(labels, list) or not labels or not all(isinstance(x, str) and LABEL_RE.match(x) for x in labels):
+            errors.append("runner.labels: a list of runner labels, e.g. [\"gom-gcp-long\", \"gom-gcp-adhoc\"]")
+        if "cpu" in runner and str(runner["cpu"]) not in ("1", "2", "4", "8"):
+            errors.append("runner.cpu: \"1\", \"2\", \"4\" or \"8\"")
+        if "memory" in runner and not re.match(r"^[1-9][0-9]*(Mi|Gi)$", str(runner["memory"])):
+            errors.append("runner.memory: e.g. \"4Gi\"")
+
+    if "lets_encrypt" in shared:
+        le = shared["lets_encrypt"]
+        if not _is_bool(le, "create"):
+            errors.append("lets_encrypt: an object with create true or false")
+        else:
+            extra = set(le) - LETS_ENCRYPT_KEYS
+            if extra:
+                errors.append(f"lets_encrypt: unknown keys {sorted(extra)}")
+            if "schedule" in le and not CRON_RE.match(str(le["schedule"])):
+                errors.append("lets_encrypt.schedule: a cron line of five fields in UTC, e.g. \"17 3 * * 1\"")
+    return errors
+
+
+def lets_encrypt_switch(shared):
+    """Whether shared services makes the certificate job, and its schedule."""
+    le = shared.get("lets_encrypt") or {}
+    return bool(le.get("create", False)), str(le.get("schedule", LETS_ENCRYPT_SCHEDULE))
+
+
+def validate(spec, shared=None, others=None):
+    """Every problem in an environment file. With the shared services file
+    (validated already) also what the two must agree on; with the other
+    environment files ({file name: spec}) also that no two ranges overlap.
     An empty list means it is safe to start."""
     errors = []
     if not isinstance(spec, dict):
         return ["must be a JSON object"]
     extra = set(spec) - SPEC_KEYS
     if extra:
-        errors.append(f"unknown keys {sorted(extra)}")
-    for k in sorted(SPEC_KEYS - set(spec)):
+        hint = ""
+        if "nat" in extra:
+            hint = " (nat is the shared services file's now: there is one NAT, for the one network)"
+        errors.append(f"unknown keys {sorted(extra)}{hint}")
+    for k in sorted(SPEC_KEYS - OPTIONAL_KEYS - set(spec)):
         errors.append(f"missing {k}")
     if errors:
         return errors
@@ -165,54 +329,34 @@ def validate(spec):
     if not REGION_RE.match(str(spec["region"])):
         errors.append(f"region: a region, e.g. europe-west1, got {spec['region']!r}")
 
-    # ---- the pieces, each on its own
-    net, nat, dns = spec["network"], spec["nat"], spec["dns"]
-    shapes_ok = True
-    if not _is_bool(net, "create"):
-        errors.append("network: an object with create true or false")
-        shapes_ok = False
-    elif net["create"]:
-        extra = set(net) - NETWORK_CREATE_KEYS
-        if extra:
-            errors.append(f"network: unknown keys {sorted(extra)} (with create true only cidr is read; "
-                          "the names are for an existing network, with create false)")
-        try:
-            cidr = ipaddress.ip_network(str(net.get("cidr", "")))
-            if cidr.version != 4 or not cidr.is_private:
-                errors.append("network.cidr: a private IPv4 range, e.g. 10.20.0.0/16")
-            elif not 8 <= cidr.prefixlen <= 20:
-                errors.append("network.cidr: between a /8 and a /20 (nodes, pods and services are carved from it)")
-        except ValueError:
-            errors.append("network.cidr: required with create true: a private IPv4 range, e.g. 10.20.0.0/16")
-    else:
-        extra = set(net) - NETWORK_EXISTING_KEYS
-        if extra:
-            errors.append(f"network: unknown keys {sorted(extra)} (with create false: network, subnetwork, "
-                          "pods_range, services_range, the existing ones)")
-        named = [k for k in NETWORK_NAMES if k in net]
-        if named and len(named) != len(NETWORK_NAMES):
-            errors.append("network: with create false name all four of network, subnetwork, pods_range and "
-                          "services_range (the existing VPC, its subnet in the region and the subnet's two "
-                          "secondary ranges), or none of them")
-        for k in named:
-            if not RESOURCE_RE.match(str(net[k])):
-                errors.append(f"network.{k}: a Google Cloud resource name")
+    # ---- the environment's range of the one network
+    cidr = None
+    if "network" in spec:
+        net = spec["network"]
+        if not isinstance(net, dict):
+            errors.append("network: an object with cidr")
+        else:
+            extra = set(net) - ENV_NETWORK_KEYS
+            if extra:
+                errors.append(f"network: unknown keys {sorted(extra)} (only cidr: the environment's range of the one "
+                              "network; the network itself is the shared services file's)")
+            cidr = _network(net.get("cidr"))
+            if cidr is None or not cidr.is_private:
+                errors.append("network.cidr: a private IPv4 range, e.g. 10.81.0.0/16")
+                cidr = None
+            elif not 8 <= cidr.prefixlen <= BLOCK_PREFIX:
+                errors.append(f"network.cidr: between a /8 and a /{BLOCK_PREFIX} (each cluster takes a "
+                              f"/{BLOCK_PREFIX} of it; a /16 holds 8 clusters)")
+                cidr = None
 
-    if not _is_bool(nat, "create"):
-        errors.append("nat: an object with create true or false")
-        shapes_ok = False
-    elif set(nat) - NAT_KEYS:
-        errors.append(f"nat: unknown keys {sorted(set(nat) - NAT_KEYS)}")
-
+    dns = spec["dns"]
     if not isinstance(dns, dict) or set(dns) != DNS_KEYS:
         errors.append("dns: an object with public_zone and private_zone")
-        shapes_ok = False
     else:
         for kind in ("public_zone", "private_zone"):
             z = dns[kind]
             if not _is_bool(z, "create"):
                 errors.append(f"dns.{kind}: an object with create true or false")
-                shapes_ok = False
                 continue
             allowed = ZONE_CREATE_KEYS if z["create"] else ZONE_EXISTING_KEYS
             extra = set(z) - allowed
@@ -226,18 +370,69 @@ def validate(spec):
                     errors.append(f"dns.{kind}.project: not a Google Cloud project ID: {z['project']!r}")
                 if "project" in z and "managed_zone" not in z:
                     errors.append(f"dns.{kind}.project: only with managed_zone")
-    if not shapes_ok or errors:
+    if errors:
         return errors
 
-    # ---- dependencies between them
-    has_network = network_names(spec) is not None
-    if nat["create"] and not has_network:
-        errors.append("nat.create is true but there is no network: set network.create true, or name the "
-                      "existing network (network, subnetwork, pods_range, services_range), or set nat.create false")
-    if dns["private_zone"]["create"] and not has_network:
-        errors.append("dns.private_zone.create is true but there is no network to attach the zone to: set "
-                      "network.create true, or name the existing network, or set dns.private_zone.create false")
+    # ---- against the shared services file
+    if shared is not None:
+        snet = shared["network"]
+        made = snet["create"]
+        if (made or shared["nat"]["create"]) and spec["region"] != shared["region"]:
+            errors.append(f"region: {spec['region']} is not the shared services region {shared['region']}: the "
+                          f"one NAT and the shared services subnet are there, and a cluster elsewhere would have "
+                          f"no way out")
+        if cidr is not None:
+            rng = _network(snet.get("range")) if "range" in snet else None
+            if rng is not None and not cidr.subnet_of(rng):
+                errors.append(f"network.cidr {cidr} is not inside the network's range {rng} "
+                              f"({SHARED_DIR}/{SHARED_STEM}.json, network.range)")
+            own = _network(snet.get("cidr")) if made else None
+            if own is not None and cidr.overlaps(own):
+                errors.append(f"network.cidr {cidr} overlaps the shared services subnet {own}")
+    if cidr is not None:
+        for fname, other in sorted((others or {}).items()):
+            # Another file may be malformed: that is its own run's to report.
+            net = other.get("network") if isinstance(other, dict) else None
+            theirs = _network(net.get("cidr")) if isinstance(net, dict) else None
+            if theirs is not None and cidr.overlaps(theirs):
+                errors.append(f"network.cidr {cidr} overlaps {theirs} in environments/{fname}")
     return errors
+
+
+def load_shared(a, required=True):
+    """The validated shared services file, or exit with every problem listed.
+    None when there is none and it is not required."""
+    path = os.path.join(a.shared_dir, f"{SHARED_STEM}.json")
+    if not os.path.exists(path):
+        if not required:
+            return None
+        fail(f"No {a.shared_dir}/{SHARED_STEM}.json: the one network, its NAT, the resolver and the runner are "
+             f"described there (copy {a.shared_dir}/example.json)")
+    shared = load_json(path, "Shared services file")
+    errors = validate_shared(shared)
+    if errors:
+        for e in errors:
+            print(f"::error::{a.shared_dir}/{SHARED_STEM}.json: {e}")
+        sys.exit(1)
+    return shared
+
+
+def environment_files(environments_dir, but=None):
+    """Every environments/<stem>.json that is an environment file (not the
+    schema, not a record), but the one named: {file name: spec}."""
+    out = {}
+    for path in sorted(glob.glob(os.path.join(environments_dir, "*.json"))):
+        fname = os.path.basename(path)
+        if fname.endswith(".outputs.json") or fname.endswith(".schema.json") or fname == f"{but}.json":
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(doc, dict):
+            out[fname] = doc
+    return out
 
 
 def load_environment(a):
@@ -247,7 +442,8 @@ def load_environment(a):
              f"letters, digits and '-')")
     rel = f"{a.environments_dir}/{a.environment}.json"
     spec = load_json(os.path.join(a.environments_dir, f"{a.environment}.json"), "Environment file")
-    errors = validate(spec)
+    errors = validate(spec, shared=load_shared(a, required=False),
+                      others=environment_files(a.environments_dir, but=a.environment))
     if errors:
         for e in errors:
             print(f"::error::{rel}: {e}")
@@ -279,42 +475,82 @@ def cluster_files(clusters_dir):
 
 
 # ------------------------------------------------------------------ tfvars
-def unit_tfvars(spec, unit, outputs, runtime, destroy=False, stem=None):
-    """What terraform/environment/<unit> reads. stem: the file's, for messages."""
-    stem = stem or spec["name"]
-    names = network_names(spec)
-    if unit == "network":
-        net = spec["network"]
-        env = {
-            "name": spec["name"],
-            "project": spec["project"],
-            "region": spec["region"],
+def shared_tfvars(shared, runtime):
+    """What terraform/shared-services reads."""
+    names = shared_network(shared)
+    net, runner = shared["network"], shared["runner"]
+    if runner["create"]:
+        missing = [k for k in ("runner_image", "runner_service_account", "runner_scripts_dir") if not runtime.get(k)]
+        if missing:
+            fail(f"runner.create is true but there is no {', '.join(missing)}: the settings RUNNER_IMAGE and "
+                 f"RUNNER_SERVICE_ACCOUNT (setup.sh with RUNNER_IMAGE and RUNNER=1 stores both) and the "
+                 f"core-stack scripts the runner runs")
+    le_create, le_schedule = lets_encrypt_switch(shared)
+    if le_create:
+        missing = [k for k in ("runner_image", "lets_encrypt_service_account", "state_bucket") if not runtime.get(k)]
+        if missing:
+            fail(f"lets_encrypt.create is true but there is no {', '.join(missing)}: setup.sh makes the job's "
+                 f"service account and the state bucket and copies the runner image (the job runs in it), and "
+                 f"stores all three in the settings")
+    return {
+        "shared": {
+            "name": shared["name"],
+            "project": shared["project"],
+            "network_project": names["project"],
+            "region": shared["region"],
+            "lets_encrypt": {"create": le_create, "schedule": le_schedule},
             "network": {
                 "create": net["create"],
+                "network": names["network"],
+                "subnetwork": names["subnetwork"],
                 "cidr": net.get("cidr", "") if net["create"] else "",
-                **(names or {k: "" for k in NETWORK_NAMES}),
             },
-            "nat": {"create": spec["nat"]["create"]},
-        }
-    else:
-        zones = zone_names(spec)
-        private = spec["dns"]["private_zone"]["create"]
-        # A network made here must exist before a zone is attached to it (a
-        # destroy only needs its name).
-        if private and spec["network"]["create"] and not destroy and not (outputs.get("network") or {}).get("network"):
-            fail(f"dns.private_zone.create is true and the network is made here, but "
-                 f"environments/{stem}.outputs.json records no network yet: run environment-network "
-                 f"(action apply) first")
-        env = {
-            "name": spec["name"],
-            "project": spec["project"],
-            "dns_name": dns_name(spec),
-            "public_zone": {"create": spec["dns"]["public_zone"]["create"],
-                            "managed_zone": (zones["public"] or {}).get("managed_zone", "")},
-            "private_zone": {"create": private,
-                             "managed_zone": (zones["private"] or {}).get("managed_zone", "")},
-            "network": names["network"] if (private and names) else "",
-        }
+            "nat": {"create": shared["nat"]["create"]},
+            "resolver": {"create": shared["resolver"]["create"]},
+            "runner": {
+                "create": runner["create"],
+                "github_org": runner.get("github_org", ""),
+                "labels": ",".join(runner.get("labels", RUNNER_LABELS)),
+                "cpu": str(runner.get("cpu", "2")),
+                "memory": runner.get("memory", "4Gi"),
+                "app_secret": RUNNER_APP_SECRET,
+            },
+        },
+        "runtime": {
+            "cost_label_name": runtime.get("cost_label_name", ""),
+            "cost_label_value": runtime.get("cost_label_value", ""),
+            "runner_image": runtime.get("runner_image", ""),
+            "runner_service_account": runtime.get("runner_service_account", ""),
+            "runner_scripts_dir": runtime.get("runner_scripts_dir", ""),
+            "lets_encrypt_service_account": runtime.get("lets_encrypt_service_account", ""),
+            "state_bucket": runtime.get("state_bucket", ""),
+        },
+    }
+
+
+def unit_tfvars(spec, unit, shared, runtime, stem=None):
+    """What terraform/environment/dns reads. shared: the shared services
+    file, or None when there is none. stem: the file's, for messages."""
+    stem = stem or spec["name"]
+    zones = zone_names(spec)
+    private = spec["dns"]["private_zone"]["create"]
+    # The private zone is attached to the one network: the shared services
+    # file names it (the workflow has made it, or it exists already).
+    if private and shared is None:
+        fail(f"dns.private_zone.create is true in environments/{stem}.json, and there is no "
+             f"{SHARED_DIR}/{SHARED_STEM}.json naming the network to attach the zone to")
+    names = shared_network(shared) if shared is not None else {"project": "", "network": ""}
+    env = {
+        "name": spec["name"],
+        "project": spec["project"],
+        "dns_name": dns_name(spec),
+        "public_zone": {"create": spec["dns"]["public_zone"]["create"],
+                        "managed_zone": (zones["public"] or {}).get("managed_zone", "")},
+        "private_zone": {"create": private,
+                         "managed_zone": (zones["private"] or {}).get("managed_zone", "")},
+        "network": names["network"] if private else "",
+        "network_project": names["project"] if private else "",
+    }
     return {"environment": env, "runtime": {
         "cost_label_name": runtime.get("cost_label_name", ""),
         "cost_label_value": runtime.get("cost_label_value", ""),
@@ -322,26 +558,37 @@ def unit_tfvars(spec, unit, outputs, runtime, destroy=False, stem=None):
 
 
 # ------------------------------------------------------------------- guard
-def dependents(spec, unit, outputs, clusters, stem=None):
-    """What in the repo still depends on a unit: reasons not to destroy it."""
-    stem = stem or spec["name"]
+def on_the_network(cluster, names):
+    """Whether a cluster file is on the network the shared services file
+    describes."""
+    net = cluster.get("network") if isinstance(cluster.get("network"), dict) else {}
+    return net.get("network") == names["network"] and (net.get("project") or cluster.get("project")) == names["project"]
+
+
+def shared_dependents(shared, clusters, environment_records):
+    """What in the repo still depends on the shared services network: reasons
+    not to destroy it. environment_records: {file name: record}."""
+    names = shared_network(shared)
     out = []
-    if unit == "network":
-        names = network_names(spec)
-        for fname, c in clusters.items():
-            net = c.get("network") if isinstance(c.get("network"), dict) else {}
-            if names and c.get("project") == spec["project"] and net.get("network") == names["network"]:
-                out.append(f"clusters/{fname} is on network {names['network']}")
-        dns = outputs.get("dns") or {}
-        if (dns.get("private_zone") or {}).get("created"):
-            out.append(f"environments/{stem}.outputs.json still records the private zone "
-                       f"{dns['private_zone'].get('managed_zone')}, attached to this network: "
-                       f"run environment-dns with action destroy first")
-    else:
-        zone = dns_name(spec)
-        for fname, c in clusters.items():
-            if str(c.get("dns_zone", "")).rstrip(".") == zone:
-                out.append(f"clusters/{fname} uses the zone {zone}")
+    for fname, c in clusters.items():
+        if on_the_network(c, names):
+            out.append(f"clusters/{fname} is on network {names['network']}")
+    for fname, rec in sorted(environment_records.items()):
+        zone = ((rec or {}).get("dns") or {}).get("private_zone") or {}
+        if zone.get("created"):
+            out.append(f"environments/{fname} still records the private zone {zone.get('managed_zone')}, attached "
+                       f"to this network: run environment-dns with action destroy first")
+    return out
+
+
+def dependents(spec, unit, outputs, clusters, stem=None):
+    """What in the repo still depends on an environment's zones: reasons not
+    to destroy them."""
+    zone = dns_name(spec)
+    out = []
+    for fname, c in clusters.items():
+        if str(c.get("dns_zone", "")).rstrip(".") == zone:
+            out.append(f"clusters/{fname} uses the zone {zone}")
     return out
 
 
@@ -363,20 +610,44 @@ def tf_value(outputs, key):
     return v.get("value") if isinstance(v, dict) and "value" in v else v
 
 
+def shared_record(shared, tf, resolver_addresses=None):
+    """shared-services/shared-services.outputs.json: what was made, by name."""
+    names = shared_network(shared)
+    net, runner = shared["network"], shared["runner"]
+    rec = {
+        "cloud": "gcp",
+        "name": shared["name"],
+        "project": shared["project"],
+        "network_project": names["project"],
+        "region": shared["region"],
+        "network": {"created": net["create"], "network": names["network"], "subnetwork": names["subnetwork"]},
+        "nat": {"created": shared["nat"]["create"]},
+        "resolver": {"created": shared["resolver"]["create"]},
+        "runner": {"created": runner["create"]},
+        "lets_encrypt": {"created": lets_encrypt_switch(shared)[0]},
+    }
+    if rec["lets_encrypt"]["created"]:
+        rec["lets_encrypt"]["job"] = tf_value(tf, "lets_encrypt_job")
+        rec["lets_encrypt"]["schedule"] = lets_encrypt_switch(shared)[1]
+    for k in ("range", "cidr"):
+        if k in net:
+            rec["network"][k] = net[k]
+    if shared["nat"]["create"]:
+        rec["nat"]["router"] = tf_value(tf, "nat_router")
+    if shared["resolver"]["create"]:
+        # Where a DNS server outside Google Cloud forwards the environments'
+        # private zones: one address in each subnet of the network.
+        rec["resolver"]["policy"] = tf_value(tf, "resolver_policy")
+        rec["resolver"]["addresses"] = sorted(resolver_addresses or [])
+    if runner["create"]:
+        rec["runner"].update({"worker_pool": tf_value(tf, "runner_worker_pool"),
+                              "github_org": runner["github_org"],
+                              "labels": runner.get("labels", RUNNER_LABELS)})
+    return rec
+
+
 def unit_record(spec, unit, tf):
-    """A unit's section of environments/<env>.outputs.json."""
-    if unit == "network":
-        names = network_names(spec)
-        rec = {"created": spec["network"]["create"]}
-        rec.update(names or {})
-        rec["nat"] = spec["nat"]["create"]
-        if spec["network"]["create"]:
-            rec["cidr"] = spec["network"]["cidr"]
-            for k in ("nodes_cidr", "pods_cidr", "services_cidr"):
-                rec[k] = tf_value(tf, k)
-        if spec["nat"]["create"]:
-            rec["nat_router"] = tf_value(tf, "nat_router")
-        return rec
+    """The dns section of environments/<env>.outputs.json."""
     zones = zone_names(spec)
     rec = {"dns_zone": dns_name(spec)}
     for kind in ("public", "private"):
@@ -394,6 +665,9 @@ def unit_record(spec, unit, tf):
 def merge_record(spec, existing, unit, section):
     """The whole record with one unit's section replaced (None: taken out)."""
     doc = dict(existing or {})
+    # An older record may hold a network section: an environment makes no
+    # network of its own any more.
+    doc.pop("network", None)
     doc.update({"cloud": "gcp", "name": spec["name"], "project": spec["project"], "region": spec["region"]})
     if section is None:
         doc.pop(unit, None)
@@ -403,14 +677,62 @@ def merge_record(spec, existing, unit, section):
 
 
 # ------------------------------------------------------------ cluster file
-def cluster_spec(spec, outputs, a, stem=None):
-    """clusters/<cluster>.json for a cluster in this environment."""
+def taken_ranges(clusters):
+    """Every range a cluster file holds for itself: [(file name, network)]."""
+    out = []
+    for fname, c in sorted(clusters.items()):
+        for r in create_cluster.cluster_ranges(c):
+            out.append((fname, r))
+    return out
+
+
+def next_block(cidr, taken, wanted=None):
+    """The cluster's block of the environment's range: the one asked for, or
+    the first /19 no cluster file holds any part of."""
+    cidr = ipaddress.ip_network(cidr)
+    if wanted:
+        block = _network(wanted)
+        if block is None or block.prefixlen != BLOCK_PREFIX or not block.subnet_of(cidr):
+            fail(f"block {wanted!r} is not a /{BLOCK_PREFIX} inside the environment's range {cidr}")
+        held = sorted({f for f, r in taken if r.overlaps(block)})
+        if held:
+            fail(f"block {block} is taken: it overlaps the ranges of {', '.join('clusters/' + f for f in held)}")
+        return block
+    for block in cidr.subnets(new_prefix=BLOCK_PREFIX):
+        if not any(r.overlaps(block) for _, r in taken):
+            return block
+    fail(f"The environment's range {cidr} has no free /{BLOCK_PREFIX} left: every block is held by a cluster "
+         f"file. Give the environment a larger range (network.cidr), or remove a cluster file that is not in use")
+
+
+def block_ranges(block):
+    """A block's two ranges: the nodes' subnet and the pods' secondary range."""
+    block = ipaddress.ip_network(block)
+    nodes = next(block.subnets(new_prefix=NODES_PREFIX))
+    pods = list(block.subnets(new_prefix=PODS_PREFIX))[-1]
+    return nodes, pods
+
+
+def block_services(block):
+    """A block's Services range: its second /22, next to the nodes' subnet
+    and below the pods' half. A range of the cluster's own, so the create does
+    not depend on GKE's managed Services range being offered on the network
+    (unconfirmed for a Shared VPC)."""
+    block = ipaddress.ip_network(block)
+    return list(block.subnets(new_prefix=SERVICES_PREFIX))[1]
+
+
+def cluster_spec(spec, shared, a, clusters, stem=None):
+    """clusters/<cluster>.json for a new cluster of this environment."""
     stem = stem or spec["name"]
-    net = outputs.get("network") or {}
-    if not all(net.get(k) for k in NETWORK_NAMES):
-        fail(f"environments/{stem}.outputs.json records no network: run environment-network "
-             f"(action apply) first. With network.create false it records the existing network the file names; "
-             f"an environment that names no network cannot have a cluster file written for it")
+    cidr = (spec.get("network") or {}).get("cidr")
+    if not cidr:
+        fail(f"environments/{stem}.json has no network.cidr, so there is no range to take a block from. Give it "
+             f"one (e.g. 10.81.0.0/16), or write clusters/{a.cluster}.json by hand, naming a subnet and a pods "
+             f"range that exist (clusters/example-gce-dev-gke1.json)")
+    names = shared_network(shared)
+    block = next_block(cidr, taken_ranges(clusters), a.block)
+    nodes, pods = block_ranges(block)
     return {
         "name": a.cluster,
         "project": spec["project"],
@@ -422,8 +744,20 @@ def cluster_spec(spec, outputs, a, stem=None):
         "dns_project": dns_project(spec),
         "kubernetes_version": a.kubernetes_version,
         "network": {
-            **{k: net[k] for k in NETWORK_NAMES},
-            "master_cidr": a.master_cidr,
+            # The create makes the cluster's subnet and its pods range on
+            # this block (terraform/create-cluster/0-network).
+            "create": True,
+            "project": names["project"],
+            "network": names["network"],
+            "subnetwork": a.cluster,
+            "pods_range": f"{a.cluster}-pods",
+            "block": str(block),
+            "nodes_cidr": str(nodes),
+            "pods_cidr": str(pods),
+            # Services on a range of the cluster's own (<cluster>-services).
+            # Take the key out, before the first create, for GKE's managed
+            # range instead.
+            "services_cidr": str(block_services(block)),
         },
         "node_pools": {
             "system": {"machine_type": a.system_machine_type, "count": a.node_count, "disk_size": 100},
@@ -431,26 +765,6 @@ def cluster_spec(spec, outputs, a, stem=None):
         },
         "global_namespaces": ["argocd", "monitoring"],
     }
-
-
-def master_cidr_clashes(cluster, clusters):
-    """Other cluster files on the same network whose control plane range
-    overlaps this one's."""
-    try:
-        mine = ipaddress.ip_network(cluster["network"]["master_cidr"])
-    except ValueError:
-        return []
-    out = []
-    for fname, c in clusters.items():
-        net = c.get("network") if isinstance(c.get("network"), dict) else {}
-        if c.get("project") != cluster["project"] or net.get("network") != cluster["network"]["network"]:
-            continue
-        try:
-            if ipaddress.ip_network(net.get("master_cidr", "")).overlaps(mine):
-                out.append(f"clusters/{fname} ({net['master_cidr']})")
-        except ValueError:
-            continue
-    return out
 
 
 # ----------------------------------------------------------- Let's Encrypt
@@ -463,10 +777,11 @@ def lets_encrypt_tfvars(spec, outputs, email, staging, secrets_project, renew_no
     runtime = runtime or {}
     stem = stem or spec["name"]
     if not EMAIL_RE.match(email or ""):
-        fail("The repository variable LETS_ENCRYPT_EMAIL is not set to an address: Let's Encrypt requires a "
-             "registration contact")
+        fail("The setting LETS_ENCRYPT_EMAIL is not set to an address: Let's Encrypt requires a "
+             "registration contact (bash scripts/settings.sh write --project <shared services project> "
+             "--set LETS_ENCRYPT_EMAIL=<address>)")
     if not PROJECT_RE.match(secrets_project or ""):
-        fail("The repository variable SECRETS_PROJECT is not set: the zone certificate is stored in the shared "
+        fail("The setting SECRETS_PROJECT is not set: the zone certificate is stored in the shared "
              "services project's Secret Manager")
     dns = outputs.get("dns") or {}
     public = dns.get("public_zone") or {}
@@ -502,24 +817,110 @@ def cert_secret_name(spec):
 
 
 # ---------------------------------------------------------------- commands
+def _how(created, existing):
+    return "create" if created else (f"existing {existing}" if existing else "none")
+
+
+def cmd_shared_validate(a):
+    shared = load_shared(a)
+    names = shared_network(shared)
+    net = shared["network"]
+    print(f"{shared['name']}: shared services project {shared['project']}, network project {names['project']}, "
+          f"region {shared['region']}")
+    print(f"  network       {_how(net['create'], names['network'])}" + (f", range {net['range']}" if "range" in net else ""))
+    print(f"  subnet        {names['subnetwork']}" + (f" {net['cidr']}" if net["create"] else ""))
+    for k in ("nat", "resolver", "runner"):
+        print(f"  {k:13} {_how(shared[k]['create'], None)}")
+    job, schedule = lets_encrypt_switch(shared)
+    print(f"  {'lets_encrypt':13} {_how(job, None)}" + (f", every {schedule} (UTC)" if job else ""))
+    # Every environment file must agree with it: found here, before anything
+    # is made.
+    bad = 0
+    files = environment_files(a.environments_dir)
+    for fname, spec in files.items():
+        others = {f: s for f, s in files.items() if f != fname}
+        for e in validate(spec, shared=shared, others=others):
+            print(f"::error::{a.environments_dir}/{fname}: {e}")
+            bad += 1
+    if bad:
+        sys.exit(1)
+    gh_output(project=shared["project"], network_project=names["project"], region=shared["region"],
+              network=names["network"], subnetwork=names["subnetwork"],
+              resolver=str(shared["resolver"]["create"]).lower(),
+              runner=str(shared["runner"]["create"]).lower(),
+              lets_encrypt=str(lets_encrypt_switch(shared)[0]).lower())
+
+
+def cmd_shared_tfvars(a):
+    shared = load_shared(a)
+    doc = shared_tfvars(shared, json.loads(a.runtime))
+    path = os.path.join(a.out, "shared-services.auto.tfvars.json")
+    write_json(path, doc)
+    names = shared_network(shared)
+    gh_output(project=shared["project"], network_project=names["project"], region=shared["region"],
+              network=names["network"], tfvars=path)
+    print(f"Wrote {path}")
+
+
+def environment_records(environments_dir):
+    out = {}
+    for path in sorted(glob.glob(os.path.join(environments_dir, "*.outputs.json"))):
+        try:
+            with open(path, encoding="utf-8") as f:
+                out[os.path.basename(path)] = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+    return out
+
+
+def cmd_shared_guard(a):
+    shared = load_shared(a)
+    found = shared_dependents(shared, cluster_files(a.clusters_dir), environment_records(a.environments_dir))
+    if not found:
+        print("Nothing in the repo depends on the shared services network.")
+        return
+    level = "warning" if a.force else "error"
+    for d in found:
+        print(f"::{level}::{d}")
+    if a.force:
+        print("force is set: destroying shared services anyway.")
+        return
+    fail(f"Refused: {len(found)} thing(s) still depend on the shared services network (above). "
+         f"Remove them first, or run again with force.")
+
+
+def cmd_shared_record(a):
+    shared = load_shared(a)
+    path = os.path.join(a.shared_dir, f"{SHARED_STEM}.outputs.json")
+    if a.destroyed:
+        if os.path.exists(path):
+            os.remove(path)
+        print(f"Removed {path}: nothing of shared services is recorded any more")
+        return
+    addresses = []
+    if a.resolver_addresses:
+        # gcloud compute addresses list --format json, purpose DNS_RESOLVER.
+        for item in load_json(a.resolver_addresses, "Resolver addresses") or []:
+            if isinstance(item, dict) and item.get("address"):
+                addresses.append(item["address"])
+    write_json(path, shared_record(shared, load_json(a.terraform_outputs, "Terraform outputs"), addresses))
+    print(f"Wrote {path}")
+
+
 def cmd_validate(a):
     spec = load_environment(a)
-    names, zones = network_names(spec), zone_names(spec)
-
-    def how(created, existing):
-        return "create" if created else (f"existing {existing}" if existing else "none")
-
+    zones = zone_names(spec)
+    cidr = (spec.get("network") or {}).get("cidr")
     print(f"{spec['name']}: project {spec['project']}, region {spec['region']}, zone {dns_name(spec)}")
-    print(f"  network       {how(spec['network']['create'], names and names['network'])}")
-    print(f"  nat           {how(spec['nat']['create'], None)}")
+    print(f"  range         {cidr or 'none (its clusters name subnets that exist)'}")
     for kind in ("public", "private"):
-        print(f"  {kind + ' zone':13} {how(spec['dns'][kind + '_zone']['create'], zones[kind] and zones[kind]['managed_zone'])}")
+        print(f"  {kind + ' zone':13} {_how(spec['dns'][kind + '_zone']['create'], zones[kind] and zones[kind]['managed_zone'])}")
     gh_output(project=spec["project"], region=spec["region"], dns_name=dns_name(spec))
 
 
 def cmd_tfvars(a):
     spec = load_environment(a)
-    doc = unit_tfvars(spec, a.unit, load_outputs(a), json.loads(a.runtime), destroy=a.destroy, stem=a.environment)
+    doc = unit_tfvars(spec, a.unit, load_shared(a, required=False), json.loads(a.runtime), stem=a.environment)
     path = os.path.join(a.out, f"{a.unit}.auto.tfvars.json")
     write_json(path, doc)
     zones = zone_names(spec)
@@ -577,18 +978,17 @@ def cmd_cluster_file(a):
     path = os.path.join(a.clusters_dir, f"{a.cluster}.json")
     if os.path.exists(path):
         fail(f"{a.clusters_dir}/{a.cluster}.json exists already: it is yours to edit, and is never overwritten here")
-    cluster = cluster_spec(spec, load_outputs(a), a, stem=a.environment)
+    cluster = cluster_spec(spec, load_shared(a), a, cluster_files(a.clusters_dir), stem=a.environment)
     errors = create_cluster.validate(cluster)
-    clashes = master_cidr_clashes(cluster, cluster_files(a.clusters_dir))
-    if clashes:
-        errors.append(f"master_cidr {a.master_cidr} overlaps another cluster's on the same network: "
-                      f"{', '.join(clashes)}. Give this one another /28")
     if errors:
         for e in errors:
             print(f"::error::{a.clusters_dir}/{a.cluster}.json: {e}")
         sys.exit(1)
     write_json(path, cluster)
-    print(f"Wrote {path}")
+    net = cluster["network"]
+    gh_output(block=net["block"], nodes_cidr=net["nodes_cidr"], pods_cidr=net["pods_cidr"])
+    print(f"Wrote {path}: block {net['block']} of {spec['name']}'s range (nodes {net['nodes_cidr']}, "
+          f"pods {net['pods_cidr']}), Kubernetes {cluster['kubernetes_version']}")
 
 
 def cmd_lets_encrypt_tfvars(a):
@@ -608,21 +1008,44 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    def dirs(s):
+        s.add_argument("--environments-dir", default="environments")
+        s.add_argument("--clusters-dir", default="clusters")
+        s.add_argument("--shared-dir", default=SHARED_DIR)
+
+    def shared_command(name, fn):
+        s = sub.add_parser(name)
+        dirs(s)
+        s.set_defaults(fn=fn)
+        return s
+
     def command(name, fn, unit=False):
         s = sub.add_parser(name)
         s.add_argument("--environment", required=True)
-        s.add_argument("--environments-dir", default="environments")
-        s.add_argument("--clusters-dir", default="clusters")
+        dirs(s)
         if unit:
             s.add_argument("--unit", required=True, choices=UNITS)
         s.set_defaults(fn=fn)
         return s
 
+    shared_command("shared-validate", cmd_shared_validate)
+    s = shared_command("shared-tfvars", cmd_shared_tfvars)
+    s.add_argument("--runtime", default="{}", help="JSON object of values from the workflow")
+    s.add_argument("--out", default="build/environment")
+    s = shared_command("shared-guard", cmd_shared_guard)
+    s.add_argument("--force", action="store_true")
+    s = shared_command("shared-record", cmd_shared_record)
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--terraform-outputs")
+    g.add_argument("--destroyed", action="store_true")
+    s.add_argument("--resolver-addresses",
+                   help="the network's inbound DNS addresses (gcloud compute addresses list --format json)")
+
     command("validate", cmd_validate)
     s = command("tfvars", cmd_tfvars, unit=True)
     s.add_argument("--runtime", default="{}", help="JSON object of values from the workflow")
     s.add_argument("--out", default="build/environment")
-    s.add_argument("--destroy", action="store_true", help="the variables for a destroy")
+    s.add_argument("--destroy", action="store_true", help="the variables for a destroy (the same ones)")
     s = command("guard", cmd_guard, unit=True)
     s.add_argument("--force", action="store_true")
     s.add_argument("--record-sets", action="append",
@@ -637,7 +1060,8 @@ def main(argv=None):
     s.add_argument("--cluster", required=True)
     s.add_argument("--kubernetes-version", required=True)
     s.add_argument("--location", default="", help="a region or a zone; default the environment's region")
-    s.add_argument("--master-cidr", default="172.16.0.0/28")
+    s.add_argument("--block", default="",
+                   help="the cluster's /19 of the environment's range; default the next free one")
     s.add_argument("--system-machine-type", default="e2-standard-4")
     s.add_argument("--general-machine-type", default="e2-standard-8")
     s.add_argument("--node-count", type=int, default=1)

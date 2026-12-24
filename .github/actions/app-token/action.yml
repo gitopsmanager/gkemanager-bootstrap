@@ -1,0 +1,37 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+name: app-token
+description: >-
+  A token as the GitHub App that commits this repo's records. The App is read
+  from Secret Manager in the shared services project (the secret
+  gom-record-github-app, which scripts/create-apps.sh stores), as the runner's
+  own identity, so its key never goes to GitHub: the key is kept in a file in
+  the job's temp folder while it signs, and deleted. Only the token, good for
+  an hour, leaves this step, masked in the log.
+
+inputs:
+  repositories:
+    description: "Repo names without their owner, comma-separated: the token is for these alone. Empty: every repo the App is installed on."
+    required: false
+    default: ""
+  secret:
+    description: "The secret's name in Secret Manager."
+    required: false
+    default: gom-record-github-app
+
+outputs:
+  token:
+    description: "The installation token."
+    value: ${{ steps.stored.outputs.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Token from the secret store
+      id: stored
+      shell: bash
+      env:
+        REPOSITORIES: ${{ inputs.repositories }}
+        SECRET: ${{ inputs.secret }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "$ACTION_PATH/../../../scripts/app-token.sh"

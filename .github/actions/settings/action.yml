@@ -1,0 +1,30 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+name: settings
+description: >-
+  The bootstrap's settings for the steps that follow, as environment variables
+  (STATE_BUCKET, SECRETS_PROJECT, DNS_PROJECT, CD_REPO, CORE_STACK_REF, ...:
+  scripts/settings.py lists them). They are read from Google Cloud's Parameter
+  Manager (the parameter gom-bootstrap-settings in the shared services
+  project, which setup.sh writes), as the runner's own identity: the runner
+  says which project in GOM_SECRETS_PROJECT. Nothing is read from GitHub's
+  variables or secrets.
+
+inputs:
+  require:
+    description: "Comma-separated settings the run cannot do without: it fails here, naming them, when one has no value."
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Read the settings
+      shell: bash
+      env:
+        REQUIRE: ${{ inputs.require }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        command -v python3 >/dev/null 2>&1 || { echo "::error::python3 is not on the runner."; exit 1; }
+        python3 "$ACTION_PATH/../../../scripts/settings.py" read --require "$REQUIRE" --github-env "$GITHUB_ENV"

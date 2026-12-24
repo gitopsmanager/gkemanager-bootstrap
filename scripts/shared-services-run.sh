@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Shared services: the work, inside a Cloud Build build that
+# scripts/shared-services.sh starts. Runs in Google's Cloud SDK image, as the
+# service account gom-shared-services, in the folder the start button staged:
+# this repo's scripts, terraform/shared-services, the shared services,
+# environment and cluster files, the runner's two scripts (runner-scripts/)
+# and run.json (what was asked for, and the settings it needs).
+#
+#   validate the shared services file
+#   -> terraform/shared-services, its own state (gs://<bucket>/shared-services/)
+#   -> list the resolver's addresses
+#   -> record it (gs://<bucket>/shared-services/shared-services.outputs.json)
+#
+# Everything it prints is also kept in
+# gs://<bucket>/shared-services/runs/<run id>.log, which the start button
+# prints when the build is over.
+set -uo pipefail
+
+export RUNNER_TEMP=/tmp
+export TF_IN_AUTOMATION=1
+TF_PIN=1.17.1   # must match the workflows' pin
+
+field() { python3 -c 'import json, sys
+v = json.load(open("run.json"))[sys.argv[1]]
+print(str(v).lower() if isinstance(v, bool) else v)' "$1"; }
+
+bucket=$(field state_bucket) || { echo "ERROR: no run.json in the build's source"; exit 1; }
+run_id=$(field run_id)
+action=$(field action)
+mode=$(field mode)
+force=$(field force)
+
+log=/tmp/shared-services.log
+exec > >(tee "$log") 2>&1
+finish() {
+  rc=$?
+  echo
+  echo "exit code $rc"
+  sleep 1   # tee's last write
+  gcloud storage cp --quiet "$log" "gs://$bucket/shared-services/runs/$run_id.log" >/dev/null 2>&1 || true
+  exit "$rc"
+}
+trap finish EXIT
+set -e
+
+echo "Shared services: $action ($mode)$([ "$force" != true ] || echo ', force')"
+python3 scripts/environment.py shared-validate | tee /tmp/validate.txt
+GITHUB_OUTPUT=/tmp/validate.out python3 scripts/environment.py shared-validate >/dev/null
+value() { sed -n "s/^$1=//p" /tmp/validate.out | tail -1; }
+project=$(value project)
+network_project=$(value network_project)
+subnetwork=$(value subnetwork)
+resolver=$(value resolver)
+runner=$(value runner)
+
+scripts_dir=""
+[ "$runner" != true ] || scripts_dir="$PWD/runner-scripts"
+runtime=$(RUNNER_SCRIPTS_DIR="$scripts_dir" python3 -c 'import json, os
+runtime = json.load(open("run.json"))["runtime"]
+runtime["runner_scripts_dir"] = os.environ["RUNNER_SCRIPTS_DIR"]
+print(json.dumps(runtime))')
+python3 scripts/environment.py shared-tfvars --runtime "$runtime"
+
+bash scripts/install_terraform.sh "$TF_PIN" >/dev/null
+export PATH="$RUNNER_TEMP/terraform-$TF_PIN:$PATH"
+terraform version | head -1
+
+export STAGE_DIR=terraform/shared-services
+export STATE_KEY=shared-services
+if [ "$action" = destroy ]; then
+  export PLAN_DESTROY=1
+elif [ "$force" != true ]; then
+  # An apply only adds and changes: a plan that would delete or replace
+  # anything is refused, listing what, before it is applied
+  # (scripts/plan_guard.py). Run again with --force if it is meant.
+  export NO_DESTROY=1
+fi
+bash scripts/run_terraform_stage.sh shared-services "$project" shared-services "$bucket" "$mode" \
+  build/environment/shared-services.auto.tfvars.json
+
+[ "$mode" = apply ] || { echo "Planned only: nothing changed."; exit 0; }
+
+record="gs://$bucket/shared-services/shared-services.outputs.json"
+if [ "$action" = destroy ]; then
+  # The record is of what was made: nothing is, any more.
+  gcloud storage rm --quiet "$record" >/dev/null 2>&1 || true
+  echo "Destroyed shared services."
+  exit 0
+fi
+
+# Google reserves the resolver's addresses itself, one in each subnet of the
+# network; Terraform cannot read them. The one in the shared services subnet
+# is recorded: it stays while clusters and their subnets come and go, and it
+# answers for the whole network.
+args=()
+if [ "$resolver" = true ]; then
+  found=0
+  # It can take a moment after the policy is made.
+  for _ in $(seq 1 12); do
+    gcloud compute addresses list --project "$network_project" \
+      --filter 'purpose = "DNS_RESOLVER"' --format json > /tmp/resolver.all.json
+    found=$(python3 -c 'import json, sys; mine = [a for a in json.load(open(sys.argv[1])) if str(a.get("subnetwork", "")).endswith("/subnetworks/" + sys.argv[3])]; json.dump(mine, open(sys.argv[2], "w")); print(len(mine))' /tmp/resolver.all.json /tmp/resolver.json "$subnetwork")
+    [ "$found" = 0 ] || break
+    sleep 10
+  done
+  if [ "$found" = 0 ]; then
+    echo "WARNING: no resolver address found in subnet $subnetwork yet. Run this again in a few minutes (it changes nothing else), or list them: gcloud compute addresses list --project $network_project --filter purpose=DNS_RESOLVER"
+  else
+    args=(--resolver-addresses /tmp/resolver.json)
+    echo "The resolver answers at:"
+    python3 -c 'import json, sys; [print("    " + a["address"]) for a in json.load(open(sys.argv[1]))]' /tmp/resolver.json
+    echo "On the DNS server of the network your VPN comes from, forward each environment's zone (<name>.gcp.<domain>) to it: the README, \"DNS\"."
+  fi
+fi
+
+python3 scripts/environment.py shared-record \
+  --terraform-outputs build/create-cluster/shared-services.outputs.json "${args[@]}"
+gcloud storage cp --quiet shared-services/shared-services.outputs.json "$record" >/dev/null
+echo "Shared services recorded in $record"

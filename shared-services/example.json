@@ -1,0 +1,24 @@
+{
+  "name": "gom",
+  "project": "acme-shared",
+  "network_project": "acme-network",
+  "region": "europe-west1",
+  "network": {
+    "create": true,
+    "range": "10.80.0.0/12",
+    "cidr": "10.80.0.0/24"
+  },
+  "nat": {
+    "create": true
+  },
+  "resolver": {
+    "create": true
+  },
+  "runner": {
+    "create": true,
+    "github_org": "acme"
+  },
+  "lets_encrypt": {
+    "create": true
+  }
+}

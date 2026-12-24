@@ -1,0 +1,151 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+# Shared services: the one network every environment's clusters go on, its
+# Cloud NAT, its inbound DNS resolver, the one GitHub Actions runner and the
+# certificate job (terraform/shared-services), as
+# shared-services/shared-services.json asks for them. Opt-in, and a try-out:
+# the create (bootstrap-create-cluster.yml) still takes a network and a runner
+# that exist already, and this is one way to have them.
+#
+# This workflow is for LATER CHANGES. The first time there is no runner to
+# run it on: setup.sh makes shared services itself (SHARED_SERVICES=1), by the
+# same script this runs, scripts/shared-services.sh. That script is only a
+# start button: the work is a Cloud Build build inside Google Cloud
+# (scripts/shared-services-run.sh), as the service account gom-shared-services,
+# which may manage networks, routers, NATs and DNS policies in the network
+# project, Cloud Run and Cloud Scheduler in the shared services project, and
+# the state under shared-services/, nothing else.
+#
+#   validate the shared services file, and every environment file against it
+#   -> start the build, and wait for it:
+#      terraform/shared-services, its own state (gs://<bucket>/shared-services/)
+#      -> list the resolver's addresses
+#      -> record it (gs://<bucket>/shared-services/shared-services.outputs.json)
+#   -> print the build's log
+#
+# A change to the runner itself (its image, its size, a new core-stack
+# release's scripts) replaces the runner this job is running on. The job is
+# then lost and shows as failed or cancelled, and the build carries on to its
+# end: look at it with the two commands the job printed, or run this again
+# once the new runner is there (it then finds nothing to change).
+#
+# Each switch in the file that is off makes nothing: network.create false uses
+# the existing network and subnet the file names; nat, resolver, runner and
+# lets_encrypt each make nothing with create false.
+#
+# action apply only adds and changes: a plan that would delete or replace
+# anything (a changed cidr replaces the subnet) is refused before it is
+# applied, unless force is set.
+#
+# action destroy removes what this made, and only that, the runner this job
+# runs on included. It is refused, before anything is planned, when a
+# clusters/*.json is still on the network or an environment's record still
+# holds a private zone (which is attached to it), unless force is set; and
+# confirm must be shared-services. After the runner is gone Google holds its
+# addresses in the subnet for an hour or two: when the destroy stops at the
+# subnet, run it again later, from your own machine
+# (bash scripts/shared-services.sh destroy --confirm shared-services).
+#
+# Safe to re-run: an apply that is up to date plans no changes, and a destroy
+# of what is gone has nothing to do. dry_run plans (the apply, or the destroy)
+# and changes nothing. Two runs queue rather than race.
+#
+# Runs on the runner in Google Cloud (gom-gcp-long), as the runner's own
+# identity: it may start the build and read how it ended. Settings come from
+# Parameter Manager (.github/actions/settings; setup.sh writes them): the
+# state bucket, the build's service account, and with runner.create the
+# runner's image, its service account and the core-stack release its two
+# scripts come from. No GitHub variable or secret is needed.
+name: shared-services
+
+run-name: "Shared services ${{ inputs.action }}${{ inputs.dry_run && ' (plan only)' || '' }} -- ${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "apply: create or update. destroy: remove what this made."
+        required: true
+        type: choice
+        default: apply
+        options:
+          - apply
+          - destroy
+      dry_run:
+        description: "Plan only; change nothing"
+        type: boolean
+        default: false
+      confirm:
+        description: "For destroy: type shared-services"
+        type: string
+        default: ""
+      force:
+        description: "apply: allow a plan that deletes or replaces. destroy: go on although something still depends on the network"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shared-services
+  cancel-in-progress: false
+
+jobs:
+  shared-services:
+    runs-on: gom-gcp-long
+    timeout-minutes: 75
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v7
+
+      - name: Check the inputs
+        env:
+          ACTION: ${{ inputs.action }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          [ -f shared-services/shared-services.json ] || { echo "::error::No shared-services/shared-services.json (copy shared-services/example.json)"; exit 1; }
+          case "$ACTION" in
+            apply) ;;
+            destroy)
+              [ "$DRY_RUN" = true ] || [ "$CONFIRM" = shared-services ] || { echo "::error::To destroy, confirm must be shared-services"; exit 1; } ;;
+            *) echo "::error::action must be apply or destroy"; exit 1 ;;
+          esac
+
+      - name: Settings
+        uses: ./.github/actions/settings
+        with:
+          require: CREATE_CLUSTER_STATE_BUCKET,SHARED_SERVICES_SERVICE_ACCOUNT
+
+      # Only for a core-stack repo of your own that is private: the runner's
+      # two scripts are then read as the GitHub App.
+      - name: Token for the core-stack repo
+        id: core_stack_app
+        if: ${{ env.CORE_STACK_REPO != 'gitopsmanager/core-stack' }}
+        uses: ./.github/actions/app-token
+
+      - name: Start the build, and wait for it
+        env:
+          ACTION: ${{ inputs.action }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE: ${{ inputs.force }}
+          CORE_STACK_TOKEN: ${{ steps.core_stack_app.outputs.token }}
+        run: |
+          set -euo pipefail
+          args=()
+          [ "$FORCE" != true ] || args+=(--force)
+          if [ "$ACTION" = destroy ]; then
+            args+=(--confirm shared-services)
+            [ "$DRY_RUN" != true ] || args+=(--plan)
+            what=destroy
+          else
+            what=apply; [ "$DRY_RUN" != true ] || what=plan
+          fi
+          bash scripts/shared-services.sh "$what" "${args[@]}" | tee "$RUNNER_TEMP/shared-services.txt"
+          {
+            echo '```'
+            tail -n 40 "$RUNNER_TEMP/shared-services.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

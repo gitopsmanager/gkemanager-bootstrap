@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "GKE environment",
-  "description": "environments/<name>.json: the network, NAT and Cloud DNS zones the clusters of one environment share. Every piece has create: true makes it (environment-network.yml, environment-dns.yml), false names the existing one instead, or none. scripts/environment.py validates the file, dependencies included; this schema describes the same shape for editors.",
+  "description": "environments/<name>.json: a project, a range of the one network and the two Cloud DNS zones the clusters of one environment share. The network itself (the VPC, the one NAT, the resolver, the runner) is described once, in shared-services/shared-services.json; an environment makes no network of its own. Each zone has create: true makes it (environment-dns.yml), false names the existing one instead, or none. scripts/environment.py validates the file, against the shared services file and the other environment files too; this schema describes the same shape for editors.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["name", "domain", "project", "region", "network", "nat", "dns"],
+  "required": ["name", "domain", "project", "region", "dns"],
   "properties": {
     "name": {
       "description": "The environment, e.g. dev. Also the DNS zone prefix and the prefix of every resource made here. It need not be the file's name: the workflows' environment input is the file's stem (environments/<environment>.json), which keys the state and the record.",
@@ -17,57 +17,26 @@
       "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$"
     },
     "project": {
-      "description": "The Google Cloud project the network, the zones and the environment's clusters are in. Each environment file names its own; two files may name two projects.",
+      "description": "The Google Cloud project the zones and the environment's clusters are in. Each environment file names its own; two files may name two projects.",
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{4,28}[a-z0-9]$"
     },
     "region": {
-      "description": "The region of the subnet and the NAT, e.g. europe-west1.",
+      "description": "The region of the environment's clusters, e.g. europe-west1. It must be the shared services file's region when that file makes the network or the NAT: the one NAT and the shared services subnet are there.",
       "type": "string",
       "pattern": "^[a-z]+-[a-z]+[0-9]$"
     },
     "network": {
-      "description": "create true: a VPC (<name>-vpc), one subnet in the region (<name>-gke) with secondary ranges for pods and services, all carved from cidr. create false: the existing VPC, subnet and secondary ranges by name, or none of them.",
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["create", "cidr"],
-          "properties": {
-            "create": { "const": true },
-            "cidr": {
-              "description": "A private IPv4 range between a /8 and a /20, e.g. 10.20.0.0/16. Nodes get the first sixteenth, services the second, pods the upper half.",
-              "type": "string"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["create"],
-          "dependentRequired": {
-            "network": ["subnetwork", "pods_range", "services_range"],
-            "subnetwork": ["network", "pods_range", "services_range"],
-            "pods_range": ["network", "subnetwork", "services_range"],
-            "services_range": ["network", "subnetwork", "pods_range"]
-          },
-          "properties": {
-            "create": { "const": false },
-            "network": { "description": "The existing VPC's name.", "$ref": "#/$defs/resource_name" },
-            "subnetwork": { "description": "Its subnet in the region.", "$ref": "#/$defs/resource_name" },
-            "pods_range": { "description": "The subnet's secondary range for pods.", "$ref": "#/$defs/resource_name" },
-            "services_range": { "description": "The subnet's secondary range for services.", "$ref": "#/$defs/resource_name" }
-          }
-        }
-      ]
-    },
-    "nat": {
-      "description": "create true: a Cloud Router and one Cloud NAT for the network (made here or named). Needs a network.",
+      "description": "Optional. The environment's range of the one network. Each cluster of the environment takes the next free /19 block of it: a subnet for its nodes and a secondary range for its pods, made by the create. Left out: the environment has no range of its own, and its cluster files name subnets that exist already.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["create"],
+      "required": ["cidr"],
       "properties": {
-        "create": { "type": "boolean" }
+        "cidr": {
+          "description": "A private IPv4 range between a /8 and a /19, e.g. 10.81.0.0/16 (a /16 holds 8 clusters). It must be inside the shared services file's network.range, apart from the shared services subnet, and must not overlap another environment's range.",
+          "type": "string",
+          "pattern": "^[0-9]{1,3}(\\.[0-9]{1,3}){3}/([89]|1[0-9])$"
+        }
       }
     },
     "dns": {
@@ -80,7 +49,7 @@
           "$ref": "#/$defs/zone"
         },
         "private_zone": {
-          "description": "create true: the private Cloud DNS zone of the same name, attached to the network. Needs a network.",
+          "description": "create true: the private Cloud DNS zone of the same name, attached to the one network (the shared services file names it).",
           "$ref": "#/$defs/zone"
         }
       }

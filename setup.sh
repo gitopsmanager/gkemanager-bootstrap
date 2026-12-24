@@ -12,11 +12,18 @@
 #   2. the state bucket (versioned, uniform access)
 #   3. an Artifact Registry repository, and the runner image copied into it
 #      (crane; the image Cloud Run runs, from your registry, not GHCR)
-#   4. prints the repository variables to set in this repo
+#   4. Config Connector's two custom roles, in each cluster project: the
+#      create grants them and makes none, so its identity needs no right to
+#      make roles
+#   5. the settings, in Parameter Manager (the parameter gom-bootstrap-settings
+#      in the shared services project; scripts/settings.py lists them): the
+#      workflows read them there, on the runner. Nothing is a GitHub variable
+#      or secret
 #
-# Then: core-stack's terraform/runners-gcp (the runners, as the module's README
-# says), with role_bindings for the create (below), and the bootstrap GitHub
-# App's webhook pointed at its scaler.
+# Then a runner. Either the one this repo makes (the try-out, README "Try it
+# from nothing": NETWORK_PROJECT, ENVIRONMENTS=1, RUNNER=1 and
+# SHARED_SERVICES=1 below), or GitOps Manager's own (the product's:
+# core-stack's terraform/runners-gcp with the role_bindings printed at the end).
 #
 # Environment:
 #   SHARED_PROJECT    the shared services project (secrets, runners, state)
@@ -31,22 +38,57 @@
 #                     runners then use RUNNER_IMAGE, which has no browser
 #   STATE_BUCKET      optional: default <SHARED_PROJECT>-gke-clusters
 #   REPOSITORY        optional: the Artifact Registry repository, default gitopsmanager
-#   ENVIRONMENTS      optional: 1 to also make the sign-ins the environment
-#                     workflows use (environment-network.yml, environment-dns.yml,
-#                     lets-encrypt.yml: a network, Cloud DNS zones and their
-#                     certificate from nothing; README, "Environments"). They
-#                     run on GitHub's own runners, so this is Workload Identity
-#                     Federation from this repo on GitHub, to a service account
-#                     per workflow (gom-environment-network, -dns, -certs) that
-#                     only that workflow file may act as. Skipped when empty or
-#                     unset: nothing below changes, and nothing more is made
-#   with ENVIRONMENTS=1:
-#   GITHUB_REPO          owner/name of this repository on GitHub: the only one
-#                        that may sign in
-#   ENVIRONMENTS_BRANCH  optional: the only branch whose runs may sign in,
-#                        default main
+#   settings, each optional, kept as they are stored when empty or unset:
+#   CD_REPO              owner/name of the CD repo
+#   CORE_STACK_REF       the core-stack tag or commit (Argo CD's chart, the
+#                        runner's two scripts)
+#   CORE_STACK_REPO      owner/name of the core-stack repo (default
+#                        gitopsmanager/core-stack, public)
+#   LETS_ENCRYPT_EMAIL   Let's Encrypt's registration contact: a real,
+#                        monitored address
+#   DNS_PROJECT          the Cloud DNS zones' project, when a cluster file
+#                        names none (default: the shared services project)
+#   COST_LABEL_NAME, COST_LABEL_VALUE   a cost label on everything made
+#   NETWORK_PROJECT   optional: the project of the one network that shared
+#                     services make (or of the existing one their file names).
+#                     Set, and apart from the shared services project or a
+#                     cluster project: it becomes a Shared VPC host and those
+#                     projects are attached to it (needs a Google Cloud
+#                     Organization, and Shared VPC Admin on it), and GKE's
+#                     service agent of each cluster project gets its host role
+#                     there and a custom role for the firewall rules its
+#                     clusters need. Nobody gets the use of the whole network:
+#                     each subnet is shared out when it is made, to who uses it
+#                     (the cluster's create; shared services). The same as
+#                     every other project: nothing is shared out. Unset:
+#                     nothing of this is done
+#   ENVIRONMENTS      optional: 1 to also make the two identities the
+#                     from-nothing path runs as, inside Google Cloud (README,
+#                     "Try it from nothing"):
+#                       gom-shared-services  the Cloud Build build that makes
+#                                            shared services (a network, a NAT,
+#                                            a resolver, the runner, the
+#                                            certificate job)
+#                       gom-lets-encrypt     the certificate job (Cloud Run)
+#                     Nothing on GitHub may act as either: no workload
+#                     identity pool is made. Skipped when empty or unset:
+#                     nothing below changes, and nothing more is made
+#   RUNNER            optional: 1 to also make the identity of the runner that
+#                     shared services make: the service account gom-runner in
+#                     the shared services project, with what the create, the
+#                     environment's DNS, core-stack's install and the example
+#                     app need (listed where it is made, below). One broad
+#                     identity, for a try-out: every workflow that runs on the
+#                     runner acts as it. Skipped when empty or unset
+#   SHARED_SERVICES   optional: 1 to make shared services at the end
+#                     (scripts/shared-services.sh apply: a Cloud Build build,
+#                     as gom-shared-services), from
+#                     shared-services/shared-services.json. Needs ENVIRONMENTS=1
+#                     now or before, RUNNER=1 with runner.create, and the
+#                     GitHub Apps stored (scripts/create-apps.sh)
+#   with ENVIRONMENTS=1 or RUNNER=1:
 #   ENVIRONMENT_PROJECTS optional: space-separated projects environments go in
-#                        (their networks and zones), default CLUSTER_PROJECTS
+#                        (their zones), default CLUSTER_PROJECTS
 set -euo pipefail
 
 : "${SHARED_PROJECT:?set SHARED_PROJECT}"
@@ -55,12 +97,41 @@ set -euo pipefail
 STATE_BUCKET="${STATE_BUCKET:-${SHARED_PROJECT}-gke-clusters}"
 REPOSITORY="${REPOSITORY:-gitopsmanager}"
 
+# The one network's project: only when asked for (NETWORK_PROJECT), or for the
+# identities and the runner, where it defaults to the shared services project.
+NET_PROJECT="${NETWORK_PROJECT:-$SHARED_PROJECT}"
+ENVIRONMENT_PROJECTS="${ENVIRONMENT_PROJECTS:-$CLUSTER_PROJECTS}"
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Python, for the settings (scripts/settings.py).
+# shellcheck source=scripts/find-python.sh
+source "$here/scripts/find-python.sh"
+find_python || { echo "error: $PYTHON_PROBLEM" >&2; exit 1; }
+
 say() { printf '\n== %s\n' "$*"; }
+
+# ensure_role <project> <role id> <title> <description> <permissions,comma-separated>
+# A custom role of the project: made when missing, left as it is when there.
+ensure_role() {
+  if gcloud iam roles describe "$2" --project "$1" >/dev/null 2>&1; then
+    echo "role $2 exists in $1"
+  else
+    gcloud iam roles create "$2" --project "$1" --title "$3" --description "$4" --stage GA --permissions "$5" >/dev/null
+    echo "role $2 made in $1"
+  fi
+}
+
+# grant <project> <member> <role>
+grant() {
+  gcloud projects add-iam-policy-binding "$1" --member "$2" --role "$3" --condition None >/dev/null
+  echo "${2#serviceAccount:}: $3 in $1"
+}
 
 say "APIs"
 shared_apis=(secretmanager.googleapis.com run.googleapis.com cloudfunctions.googleapis.com
   cloudbuild.googleapis.com artifactregistry.googleapis.com storage.googleapis.com iam.googleapis.com
-  iamcredentials.googleapis.com cloudresourcemanager.googleapis.com dns.googleapis.com compute.googleapis.com)
+  iamcredentials.googleapis.com cloudresourcemanager.googleapis.com dns.googleapis.com compute.googleapis.com
+  parametermanager.googleapis.com cloudscheduler.googleapis.com logging.googleapis.com)
 gcloud services enable "${shared_apis[@]}" --project "$SHARED_PROJECT"
 for p in $CLUSTER_PROJECTS; do
   gcloud services enable container.googleapis.com compute.googleapis.com iam.googleapis.com \
@@ -94,6 +165,7 @@ if [ -n "${RUNNER_IMAGE:-}" ]; then
   gcloud auth print-access-token | crane auth login "$REGION-docker.pkg.dev" -u oauth2accesstoken --password-stdin
   crane copy "$RUNNER_IMAGE" "$target:${digest#sha256:}"
   echo "runner_image = \"$target@$digest\""
+  runner_image_copied="$target@$digest"
 fi
 
 if [ -n "${RUNNER_CAPTURE_IMAGE:-}" ]; then
@@ -107,129 +179,169 @@ if [ -n "${RUNNER_CAPTURE_IMAGE:-}" ]; then
   echo "images_image = \"$target@$digest\""
 fi
 
-# Opt-in (ENVIRONMENTS=1): the environment workflows' sign-ins. One pool and
-# provider, and a service account per workflow, each of which only its own
-# workflow file on the one branch may act as, with only what that workflow
-# needs:
-#   gom-environment-network  environment-network.yml  networks, routers and
-#                            NATs in the environment projects; the state under
-#                            environments/<environment>/network/
-#   gom-environment-dns      environment-dns.yml      Cloud DNS in the
-#                            environment projects; the state under .../dns/
-#   gom-environment-certs    lets-encrypt.yml         record sets in those
-#                            projects' zones (the DNS-01 challenge, a custom
-#                            role); the <prefix>-dns-zone-certs secrets in the
-#                            shared services project; the state under
-#                            .../lets-encrypt/ (it holds the private key)
-# None is the create's identity, and none reads a cluster's state or another
-# unit's. environment-cluster-file.yml does not sign in to Google Cloud.
-#
-# The workflow is the token's workflow_ref claim
-# (<owner>/<repo>/.github/workflows/<file>@refs/heads/<branch>): the workflow
-# the run is of. These workflows are started by workflow_dispatch and define
-# their jobs themselves, so that is the file whose steps ask for the token.
-# job_workflow_ref names the same file for such a job, but is documented for
-# jobs that come from a reusable workflow, which these are not. Renaming a
-# workflow file, or running it from another branch, ends its sign-in until
-# this is run again.
-if [ "${ENVIRONMENTS:-}" = 1 ]; then
-  : "${GITHUB_REPO:?set GITHUB_REPO (owner/name of this repository on GitHub) with ENVIRONMENTS=1}"
-  [[ "$GITHUB_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "GITHUB_REPO must be owner/name"; exit 1; }
-  ENVIRONMENTS_BRANCH="${ENVIRONMENTS_BRANCH:-main}"
-  ENVIRONMENT_PROJECTS="${ENVIRONMENT_PROJECTS:-$CLUSTER_PROJECTS}"
-  env_pool=gom-github
-  env_provider=gom-environments
-  env_certs_role=gomEnvironmentCertsDns
-  shared_number=$(gcloud projects describe "$SHARED_PROJECT" --format 'value(projectNumber)')
-  env_condition=$(mktemp)
+# Config Connector's identity on a cluster (terraform/cluster-identities/cnrm)
+# is granted two custom roles of the cluster's project: the node pool calls
+# and nothing else about a cluster, and service accounts (the grant narrows
+# it to gom-* ones). Made here, once per project, by the operator: the create
+# only grants them.
+say "Config Connector's custom roles"
+for p in $CLUSTER_PROJECTS; do
+  ensure_role "$p" gomCnrmNodePools "GitOps Manager node pools" \
+    "Config Connector on a GKE cluster: node pool calls only (gkemanager-bootstrap)" \
+    container.clusters.get,container.nodePools.create,container.nodePools.delete,container.nodePools.get,container.nodePools.list,container.nodePools.update,container.operations.get,container.operations.list
+  ensure_role "$p" gomCnrmAppAccounts "GitOps Manager workload identities" \
+    "Config Connector on a GKE cluster: service accounts and their IAM policies (gkemanager-bootstrap)" \
+    iam.serviceAccounts.create,iam.serviceAccounts.delete,iam.serviceAccounts.get,iam.serviceAccounts.list,iam.serviceAccounts.update,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.setIamPolicy
+done
 
-  # env_sa <unit>: the unit's service account.
-  env_sa() { echo "gom-environment-$1@$SHARED_PROJECT.iam.gserviceaccount.com"; }
-
-  # env_account <unit> <workflow file> <display name>: the service account,
-  # and its one principal: that workflow file on the branch, in this repo.
-  env_account() {
-    local unit=$1 workflow=$2 display=$3 sa
-    sa=$(env_sa "$unit")
-    if gcloud iam service-accounts describe "$sa" --project "$SHARED_PROJECT" >/dev/null 2>&1; then
-      echo "$sa: exists"
+# Opt-in (NETWORK_PROJECT): the one network's project. Apart from a project
+# that uses the network, it is a Shared VPC host and they are its service
+# projects: their clusters and the runner then sit on its subnets.
+if [ -n "${NETWORK_PROJECT:-}" ]; then
+  say "Network project $NETWORK_PROJECT"
+  gcloud services enable compute.googleapis.com dns.googleapis.com --project "$NETWORK_PROJECT"
+  service_projects=""
+  for p in $SHARED_PROJECT $CLUSTER_PROJECTS; do
+    [ "$p" = "$NETWORK_PROJECT" ] && continue
+    case " $service_projects " in *" $p "*) ;; *) service_projects="$service_projects $p" ;; esac
+  done
+  if [ -z "$service_projects" ]; then
+    echo "every project is $NETWORK_PROJECT: nothing to share out"
+  else
+    if [ "$(gcloud compute projects describe "$NETWORK_PROJECT" --format 'value(xpnProjectStatus)')" = HOST ]; then
+      echo "$NETWORK_PROJECT: a Shared VPC host already"
     else
-      gcloud iam service-accounts create "gom-environment-$unit" --project "$SHARED_PROJECT" --display-name "$display"
+      gcloud compute shared-vpc enable "$NETWORK_PROJECT"
     fi
-    gcloud iam service-accounts add-iam-policy-binding "$sa" --project "$SHARED_PROJECT" \
-      --role roles/iam.workloadIdentityUser \
-      --member "principalSet://iam.googleapis.com/projects/$shared_number/locations/global/workloadIdentityPools/$env_pool/attribute.workflow_ref/$GITHUB_REPO/.github/workflows/$workflow@refs/heads/$ENVIRONMENTS_BRANCH" >/dev/null
-    echo "$sa: only .github/workflows/$workflow at refs/heads/$ENVIRONMENTS_BRANCH may act as it"
-  }
+    for p in $service_projects; do
+      if [ "$(gcloud compute shared-vpc get-host-project "$p" --format 'value(name)' 2>/dev/null)" = "$NETWORK_PROJECT" ]; then
+        echo "$p: attached already"
+      else
+        gcloud compute shared-vpc associated-projects add "$p" --host-project "$NETWORK_PROJECT"
+      fi
+    done
+    # GKE in a service project. Its service agent gets, in the host project:
+    #   - Host Service Agent User, which Google asks for at project level
+    #   - the firewall rules its clusters need, and nothing else of the
+    #     host's security: a custom role with the permissions Google's Shared
+    #     VPC page lists, in place of Compute Security Admin
+    # The use of a subnet (Compute Network User) is not given here: each
+    # cluster's create gives it on the cluster's own subnet, to this agent and
+    # to the Google APIs agent (terraform/create-cluster/0-network).
+    ensure_role "$NETWORK_PROJECT" gomGkeFirewall "GitOps Manager: GKE firewall rules" \
+      "GKE's service agent of a service project: the firewall rules its clusters need (gkemanager-bootstrap)" \
+      compute.networks.updatePolicy,compute.firewalls.list,compute.firewalls.get,compute.firewalls.create,compute.firewalls.update,compute.firewalls.delete
+    for p in $CLUSTER_PROJECTS; do
+      [ "$p" = "$NETWORK_PROJECT" ] && continue
+      n=$(gcloud projects describe "$p" --format 'value(projectNumber)')
+      gke="serviceAccount:service-$n@container-engine-robot.iam.gserviceaccount.com"
+      grant "$NETWORK_PROJECT" "$gke" roles/container.hostServiceAgentUser
+      grant "$NETWORK_PROJECT" "$gke" "projects/$NETWORK_PROJECT/roles/gomGkeFirewall"
+    done
+    # The runner (Cloud Run, in the shared services project) on a host subnet:
+    # shared services give Cloud Run's service agent the use of the shared
+    # services subnet when they make it (terraform/shared-services).
+    # The agent exists once Cloud Run has been used; ask for it now, so that
+    # grant has someone to name.
+    if [ "$SHARED_PROJECT" != "$NETWORK_PROJECT" ]; then
+      gcloud beta services identity create --service run.googleapis.com --project "$SHARED_PROJECT" --quiet >/dev/null 2>&1 || true
+      echo "Cloud Run's service agent of $SHARED_PROJECT: asked for"
+    fi
+  fi
+fi
 
-  # env_state <unit> <state folder>: the unit's own state, and nothing else in
-  # the bucket: objects under environments/<environment>/<state folder>/, and
-  # listing that folder (Terraform lists it for its workspaces).
-  env_state() {
-    local unit=$1 folder=$2
-    {
-      echo "title: environments-$folder-state"
-      echo "description: Only the state under environments/<environment>/$folder/"
-      echo "expression: '(resource.name.startsWith(\"projects/_/buckets/$STATE_BUCKET/objects/environments/\") && resource.name.extract(\"/objects/environments/{environment}/$folder/\") != \"\") || (api.getAttribute(\"storage.googleapis.com/objectListPrefix\", \"\").startsWith(\"environments/\") && api.getAttribute(\"storage.googleapis.com/objectListPrefix\", \"\").endsWith(\"/$folder/\"))'"
-    } > "$env_condition"
-    gcloud storage buckets add-iam-policy-binding "gs://$STATE_BUCKET" --member "serviceAccount:$(env_sa "$unit")" \
-      --role roles/storage.objectAdmin --condition-from-file "$env_condition" >/dev/null
-    echo "gom-environment-$unit: roles/storage.objectAdmin on gs://$STATE_BUCKET (environments/<environment>/$folder/ only)"
-  }
+# bucket_grant <account> <role> <title> <description> <expression>: a role on
+# the state bucket, for part of it only.
+bucket_condition=$(mktemp)
+trap 'rm -f "$bucket_condition"' EXIT
+bucket_grant() {
+  {
+    echo "title: $3"
+    echo "description: $4"
+    echo "expression: '$5'"
+  } > "$bucket_condition"
+  gcloud storage buckets add-iam-policy-binding "gs://$STATE_BUCKET" --member "serviceAccount:$1" \
+    --role "$2" --condition-from-file "$bucket_condition" >/dev/null
+  echo "${1%%@*}: $2 on gs://$STATE_BUCKET ($4)"
+}
+
+# account <name> <display name>: a service account of the shared services
+# project, made when missing.
+account() {
+  if gcloud iam service-accounts describe "$1@$SHARED_PROJECT.iam.gserviceaccount.com" --project "$SHARED_PROJECT" >/dev/null 2>&1; then
+    echo "$1@$SHARED_PROJECT.iam.gserviceaccount.com: exists"
+  else
+    gcloud iam service-accounts create "$1" --project "$SHARED_PROJECT" --display-name "$2"
+  fi
+}
+
+shared_services_sa="gom-shared-services@$SHARED_PROJECT.iam.gserviceaccount.com"
+lets_encrypt_sa="gom-lets-encrypt@$SHARED_PROJECT.iam.gserviceaccount.com"
+runner_sa="gom-runner@$SHARED_PROJECT.iam.gserviceaccount.com"
+
+# Opt-in (ENVIRONMENTS=1): the two identities the from-nothing path runs as,
+# both inside Google Cloud, each with only what its own work needs:
+#   gom-shared-services   the Cloud Build build scripts/shared-services.sh
+#                         starts: networks, routers, NATs and DNS policies in
+#                         the network project; Cloud Run (the runner's worker
+#                         pool, the certificate job) and Cloud Scheduler (the
+#                         job's weekly start) in the shared services project;
+#                         the state bucket's folder shared-services/ (its
+#                         state, the build's source, its log and its record)
+#   gom-lets-encrypt      the certificate job: record sets in the environment
+#                         projects' zones (the DNS-01 challenge, a custom
+#                         role: it can make or delete no zone); the
+#                         <prefix>-dns-zone-certs secrets in the shared
+#                         services project and no other secret; in the state
+#                         bucket its own source (lets-encrypt/source/, read
+#                         only) and each environment's lets-encrypt/ folder
+#                         (the state, which holds the certificate's private
+#                         key, and the request and result beside it)
+# Neither is the create's identity, and neither reads a cluster's state.
+# Nothing on GitHub may act as either: a build is started, and the job is
+# started, by who has the right to start it (you; the runner, with RUNNER=1).
+# (From before 24 Dec 2026 and no longer made or used: the workload identity
+# pool gom-github with its provider gom-environments, and the service accounts
+# gom-environment-network, gom-environment-dns and gom-environment-certs.
+# Delete them by hand if a project has them.)
+if [ "${ENVIRONMENTS:-}" = 1 ]; then
+  env_certs_role=gomEnvironmentCertsDns
 
   say "Environments: APIs"
-  gcloud services enable sts.googleapis.com iamcredentials.googleapis.com iam.googleapis.com --project "$SHARED_PROJECT"
   for p in $ENVIRONMENT_PROJECTS; do
     gcloud services enable compute.googleapis.com dns.googleapis.com --project "$p"
   done
-
-  say "Environments: workload identity pool $env_pool, provider $env_provider ($GITHUB_REPO, $ENVIRONMENTS_BRANCH)"
-  if gcloud iam workload-identity-pools describe "$env_pool" --location global --project "$SHARED_PROJECT" >/dev/null 2>&1; then
-    echo "pool exists"
-  else
-    gcloud iam workload-identity-pools create "$env_pool" --location global --project "$SHARED_PROJECT" \
-      --display-name "GitHub Actions"
-  fi
-  if gcloud iam workload-identity-pools providers describe "$env_provider" --workload-identity-pool "$env_pool" \
-       --location global --project "$SHARED_PROJECT" >/dev/null 2>&1; then
-    echo "provider exists"
-  else
-    # Only this repository, and only runs of its one branch: a run from any
-    # other branch or a fork is refused at the sign-in. Which workflow it is
-    # (attribute.workflow_ref) then decides which service account.
-    gcloud iam workload-identity-pools providers create-oidc "$env_provider" --workload-identity-pool "$env_pool" \
-      --location global --project "$SHARED_PROJECT" --display-name "Environment workflows" \
-      --issuer-uri "https://token.actions.githubusercontent.com" \
-      --attribute-mapping "google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref,attribute.workflow_ref=assertion.workflow_ref" \
-      --attribute-condition "assertion.repository == '$GITHUB_REPO' && assertion.ref == 'refs/heads/$ENVIRONMENTS_BRANCH'"
-  fi
+  gcloud services enable compute.googleapis.com dns.googleapis.com --project "$NET_PROJECT"
 
   say "Environments: service accounts"
-  env_account network environment-network.yml "Environment network workflow (GitHub Actions)"
-  env_account dns environment-dns.yml "Environment DNS workflow (GitHub Actions)"
-  env_account certs lets-encrypt.yml "Environment certificates workflow (GitHub Actions)"
+  account gom-shared-services "Shared services (Cloud Build, gkemanager-bootstrap)"
+  account gom-lets-encrypt "Environment certificates (Cloud Run job, gkemanager-bootstrap)"
 
   say "Environments: roles"
+  # Shared services: the network, its NAT and its DNS policy in the network
+  # project; the runner's worker pool, the certificate job and its schedule in
+  # the shared services project; its own log.
+  grant "$NET_PROJECT" "serviceAccount:$shared_services_sa" roles/compute.networkAdmin
+  grant "$NET_PROJECT" "serviceAccount:$shared_services_sa" roles/dns.admin
+  for r in roles/run.admin roles/cloudscheduler.admin roles/logging.logWriter; do
+    grant "$SHARED_PROJECT" "serviceAccount:$shared_services_sa" "$r"
+  done
+  # It makes the certificate job, which runs as gom-lets-encrypt, and the
+  # schedule, which starts the job as that account too.
+  gcloud iam service-accounts add-iam-policy-binding "$lets_encrypt_sa" --project "$SHARED_PROJECT" \
+    --role roles/iam.serviceAccountUser --member "serviceAccount:$shared_services_sa" >/dev/null
+  echo "gom-shared-services: may make the job that runs as gom-lets-encrypt"
+  bucket_grant "$shared_services_sa" roles/storage.objectAdmin shared-services \
+    "shared-services/ only" \
+    "resource.name.startsWith(\"projects/_/buckets/$STATE_BUCKET/objects/shared-services/\") || api.getAttribute(\"storage.googleapis.com/objectListPrefix\", \"\").startsWith(\"shared-services/\")"
+
   for p in $ENVIRONMENT_PROJECTS; do
-    gcloud projects add-iam-policy-binding "$p" --member "serviceAccount:$(env_sa network)" \
-      --role roles/compute.networkAdmin --condition None >/dev/null
-    echo "gom-environment-network: roles/compute.networkAdmin in $p"
-    gcloud projects add-iam-policy-binding "$p" --member "serviceAccount:$(env_sa dns)" \
-      --role roles/dns.admin --condition None >/dev/null
-    echo "gom-environment-dns: roles/dns.admin in $p"
     # The certificates' DNS-01 challenge: record sets and their changes, and
     # reading the zone. Not zones themselves, and nothing else of Cloud DNS.
-    if gcloud iam roles describe "$env_certs_role" --project "$p" >/dev/null 2>&1; then
-      echo "role $env_certs_role exists in $p"
-    else
-      gcloud iam roles create "$env_certs_role" --project "$p" --title "Environment certificates: DNS-01 records" \
-        --description "Write the Let's Encrypt challenge record in a Cloud DNS zone (gkemanager-bootstrap lets-encrypt.yml)" \
-        --stage GA \
-        --permissions dns.managedZones.get,dns.managedZones.list,dns.resourceRecordSets.list,dns.resourceRecordSets.get,dns.resourceRecordSets.create,dns.resourceRecordSets.update,dns.resourceRecordSets.delete,dns.changes.create,dns.changes.get,dns.changes.list >/dev/null
-    fi
-    gcloud projects add-iam-policy-binding "$p" --member "serviceAccount:$(env_sa certs)" \
-      --role "projects/$p/roles/$env_certs_role" --condition None >/dev/null
-    echo "gom-environment-certs: $env_certs_role (record sets only) in $p"
+    ensure_role "$p" "$env_certs_role" "Environment certificates: DNS-01 records" \
+      "Write the Let's Encrypt challenge record in a Cloud DNS zone (gkemanager-bootstrap, the certificate job)" \
+      dns.managedZones.get,dns.managedZones.list,dns.resourceRecordSets.list,dns.resourceRecordSets.get,dns.resourceRecordSets.create,dns.resourceRecordSets.update,dns.resourceRecordSets.delete,dns.changes.create,dns.changes.get,dns.changes.list
+    grant "$p" "serviceAccount:$lets_encrypt_sa" "projects/$p/roles/$env_certs_role"
   done
   # The zone certificates: the secrets named <prefix>-dns-zone-certs in the
   # shared services project, and no other secret.
@@ -237,52 +349,148 @@ if [ "${ENVIRONMENTS:-}" = 1 ]; then
     echo 'title: zone-certificates'
     echo 'description: Only the zone certificates (<prefix>-dns-zone-certs)'
     echo "expression: 'resource.name.endsWith(\"-dns-zone-certs\") || resource.name.extract(\"/secrets/{secret}/versions/\").endsWith(\"-dns-zone-certs\")'"
-  } > "$env_condition"
-  gcloud projects add-iam-policy-binding "$SHARED_PROJECT" --member "serviceAccount:$(env_sa certs)" \
-    --role roles/secretmanager.admin --condition-from-file "$env_condition" >/dev/null
-  echo "gom-environment-certs: roles/secretmanager.admin in $SHARED_PROJECT (the zone certificates only)"
-  env_state network network
-  env_state dns dns
-  env_state certs lets-encrypt
-  rm -f "$env_condition"
+  } > "$bucket_condition"
+  gcloud projects add-iam-policy-binding "$SHARED_PROJECT" --member "serviceAccount:$lets_encrypt_sa" \
+    --role roles/secretmanager.admin --condition-from-file "$bucket_condition" >/dev/null
+  echo "gom-lets-encrypt: roles/secretmanager.admin in $SHARED_PROJECT (the zone certificates only)"
+  # Each environment's lets-encrypt/ folder, and the names under
+  # environments/ (it looks for every environment's request).
+  bucket_grant "$lets_encrypt_sa" roles/storage.objectAdmin lets-encrypt-state \
+    "environments/<environment>/lets-encrypt/ only" \
+    "(resource.name.startsWith(\"projects/_/buckets/$STATE_BUCKET/objects/environments/\") && resource.name.extract(\"/objects/environments/{environment}/lets-encrypt/\") != \"\") || api.getAttribute(\"storage.googleapis.com/objectListPrefix\", \"\").startsWith(\"environments/\")"
+  bucket_grant "$lets_encrypt_sa" roles/storage.objectViewer lets-encrypt-source \
+    "lets-encrypt/source/ only, to read" \
+    "resource.name.startsWith(\"projects/_/buckets/$STATE_BUCKET/objects/lets-encrypt/source/\") || api.getAttribute(\"storage.googleapis.com/objectListPrefix\", \"\").startsWith(\"lets-encrypt/source/\")"
+fi
+
+# Opt-in (RUNNER=1): the identity of the one runner shared services make. The
+# create, the environment's DNS, core-stack's install and the example app's
+# deploy all run on it, so it holds what all of them need:
+#   each cluster project     create clusters, their node service accounts and
+#                            Config Connector's identity (its two custom roles
+#                            are made above, so the runner makes no role)
+#   each environment project Cloud DNS (the environment's zones)
+#   the shared services      secrets (the Argo CD admin password, the GitHub
+#   project                  Apps, the zone certificates), IAM (External
+#                            Secrets' grant, the nodes' image pull), push to
+#                            the Artifact Registry (the example app), reading
+#                            the settings, starting the certificate job, and
+#                            starting a shared services build
+#   the network project      each cluster's own subnet, and who may use it;
+#                            attaching a private zone to the network
+#   the state bucket         every state in it
+# Broad, and one identity: any workflow of the GitHub organization that asks
+# for the runner's labels acts as it. A try-out; GitOps Manager's own runners
+# (the product) split this up.
+if [ "${RUNNER:-}" = 1 ]; then
+  say "Runner: service account $runner_sa"
+  account gom-runner "GitHub Actions runner (gkemanager-bootstrap)"
+  for p in $CLUSTER_PROJECTS; do
+    for r in roles/container.admin roles/iam.serviceAccountAdmin roles/iam.serviceAccountUser \
+             roles/resourcemanager.projectIamAdmin; do
+      grant "$p" "serviceAccount:$runner_sa" "$r"
+    done
+  done
+  for p in $ENVIRONMENT_PROJECTS; do
+    gcloud services enable dns.googleapis.com --project "$p"
+    grant "$p" "serviceAccount:$runner_sa" roles/dns.admin
+  done
+  # Settings; the certificate job (start it with the environment's name, and
+  # wait for it); a shared services build (start it, and read how it ended).
+  # Service Usage Consumer goes with Cloud Build Editor: Google's "Configure
+  # access to Cloud Build resources" page asks for it to run gcloud builds.
+  for r in roles/secretmanager.admin roles/resourcemanager.projectIamAdmin roles/artifactregistry.writer \
+           roles/parametermanager.parameterViewer roles/run.jobsExecutorWithOverrides roles/run.viewer \
+           roles/cloudbuild.builds.editor roles/serviceusage.serviceUsageConsumer; do
+    grant "$SHARED_PROJECT" "serviceAccount:$runner_sa" "$r"
+  done
+  # A private zone is attached to the network: that is asked of the network's
+  # project (dns.networks.bindPrivateDNSZone).
+  for r in roles/compute.networkAdmin roles/compute.networkUser roles/dns.admin; do
+    grant "$NET_PROJECT" "serviceAccount:$runner_sa" "$r"
+  done
+  gcloud storage buckets add-iam-policy-binding "gs://$STATE_BUCKET" --member "serviceAccount:$runner_sa" \
+    --role roles/storage.objectAdmin >/dev/null
+  echo "gom-runner: roles/storage.objectAdmin on gs://$STATE_BUCKET"
+  if gcloud iam service-accounts describe "$shared_services_sa" --project "$SHARED_PROJECT" >/dev/null 2>&1; then
+    # The build deploys the worker pool that runs as the runner.
+    gcloud iam service-accounts add-iam-policy-binding "$runner_sa" --project "$SHARED_PROJECT" \
+      --role roles/iam.serviceAccountUser --member "serviceAccount:$shared_services_sa" >/dev/null
+    echo "gom-shared-services: may deploy the worker pool that runs as gom-runner"
+    # The shared-services workflow, on the runner, starts a build that runs as
+    # gom-shared-services.
+    gcloud iam service-accounts add-iam-policy-binding "$shared_services_sa" --project "$SHARED_PROJECT" \
+      --role roles/iam.serviceAccountUser --member "serviceAccount:$runner_sa" >/dev/null
+    echo "gom-runner: may start a build that runs as gom-shared-services"
+  else
+    echo "gom-shared-services does not exist yet: run this again with ENVIRONMENTS=1 and RUNNER=1 together"
+  fi
+fi
+
+# The settings: what the workflows read on the runner. Kept as they are
+# stored when a value is empty here; a new version only when something
+# changes.
+say "Settings (Parameter Manager, $SHARED_PROJECT)"
+settings=(--set "CREATE_CLUSTER_STATE_BUCKET=$STATE_BUCKET" --set "SECRETS_PROJECT=$SHARED_PROJECT"
+  --set "REGION=$REGION" --set "NETWORK_PROJECT=${NETWORK_PROJECT:-}" --set "DNS_PROJECT=${DNS_PROJECT:-}"
+  --set "CD_REPO=${CD_REPO:-}" --set "CORE_STACK_REF=${CORE_STACK_REF:-}" --set "CORE_STACK_REPO=${CORE_STACK_REPO:-}"
+  --set "LETS_ENCRYPT_EMAIL=${LETS_ENCRYPT_EMAIL:-}"
+  --set "COST_LABEL_NAME=${COST_LABEL_NAME:-}" --set "COST_LABEL_VALUE=${COST_LABEL_VALUE:-}"
+  --set "RUNNER_IMAGE=${runner_image_copied:-}")
+[ "${ENVIRONMENTS:-}" != 1 ] || settings+=(--set "SHARED_SERVICES_SERVICE_ACCOUNT=$shared_services_sa"
+  --set "LETS_ENCRYPT_SERVICE_ACCOUNT=$lets_encrypt_sa")
+[ "${RUNNER:-}" != 1 ] || settings+=(--set "RUNNER_SERVICE_ACCOUNT=$runner_sa")
+python3 "$here/scripts/settings.py" write --project "$SHARED_PROJECT" "${settings[@]}"
+python3 "$here/scripts/settings.py" show --project "$SHARED_PROJECT"
+
+# Opt-in (SHARED_SERVICES=1): make shared services now, inside Google Cloud.
+if [ "${SHARED_SERVICES:-}" = 1 ]; then
+  say "Shared services (Cloud Build)"
+  # A grant made a moment ago can take a minute to hold: when the build is
+  # refused for a missing permission, run this again.
+  bash "$here/scripts/shared-services.sh" apply
 fi
 
 say "Next"
 cat <<EOF
-Repository variables for this repo (Settings > Secrets and variables > Actions):
-  CREATE_CLUSTER_STATE_BUCKET = $STATE_BUCKET
-  SECRETS_PROJECT             = $SHARED_PROJECT
-  CD_REPO                     = <owner>/<cd repo>
-  CORE_STACK_REF              = <the core-stack tag>
-And: Settings > Actions > General > Workflow permissions > Allow GitHub Actions
-to create and approve pull requests (the create commits its record through one).
+The settings are stored: nothing to set on GitHub. To change one later:
+  bash scripts/settings.sh write --project $SHARED_PROJECT --set CD_REPO=<owner>/<cd repo>
+Still to do on GitHub, once: Settings > Actions > General > Workflow
+permissions > Allow GitHub Actions to create and approve pull requests (the
+create commits its record through one).
+EOF
+missing=""
+for k in CD_REPO CORE_STACK_REF; do
+  python3 "$here/scripts/settings.py" read --project "$SHARED_PROJECT" 2>/dev/null | grep -q "^$k=" || missing="$missing $k"
+done
+[ -z "$missing" ] || echo "Not set yet, and the create needs them:$missing"
 
-core-stack terraform/runners-gcp, role_bindings for the create (each cluster project,
-and the shared services project):
+if [ "${ENVIRONMENTS:-}" = 1 ] || [ "${RUNNER:-}" = 1 ]; then
+  cat <<EOF
+
+From nothing (README, "Try it from nothing"): scripts/create-apps.sh stores
+the GitHub Apps; copy shared-services/example.json to
+shared-services/shared-services.json and environments/example-dev.json to
+environments/<environment>.json; then
+  bash scripts/shared-services.sh apply       (or this again with SHARED_SERVICES=1)
+and, on the runner that makes: the workflows environment-dns, lets-encrypt and
+bootstrap-create-cluster.
+EOF
+fi
+
+cat <<EOF
+
+With GitOps Manager's own runners instead (not RUNNER=1): core-stack
+terraform/runners-gcp, role_bindings for the create (each cluster project, and
+the shared services project):
 EOF
 for p in $CLUSTER_PROJECTS; do
   for r in roles/container.admin roles/iam.serviceAccountAdmin roles/iam.serviceAccountUser roles/resourcemanager.projectIamAdmin; do
     echo "  { project = \"$p\", role = \"$r\" },"
   done
 done
-for r in roles/secretmanager.admin roles/resourcemanager.projectIamAdmin; do
+for r in roles/secretmanager.admin roles/resourcemanager.projectIamAdmin roles/parametermanager.parameterViewer; do
   echo "  { project = \"$SHARED_PROJECT\", role = \"$r\" },"
 done
 echo "and roles/storage.objectAdmin on gs://$STATE_BUCKET:"
 echo "  gcloud storage buckets add-iam-policy-binding gs://$STATE_BUCKET --member serviceAccount:<runners SA> --role roles/storage.objectAdmin"
-
-if [ "${ENVIRONMENTS:-}" = 1 ]; then
-  cat <<EOF
-
-Environments (environment-network.yml, environment-dns.yml, lets-encrypt.yml):
-repository variables for this repo
-  ENVIRONMENTS_WORKLOAD_IDENTITY_PROVIDER = projects/$shared_number/locations/global/workloadIdentityPools/$env_pool/providers/$env_provider
-  ENVIRONMENTS_NETWORK_SERVICE_ACCOUNT    = $(env_sa network)
-  ENVIRONMENTS_DNS_SERVICE_ACCOUNT        = $(env_sa dns)
-  ENVIRONMENTS_CERTS_SERVICE_ACCOUNT      = $(env_sa certs)
-Each is its own workflow's only, from $GITHUB_REPO, branch $ENVIRONMENTS_BRANCH. Then
-copy environments/example-dev.json to environments/<environment>.json and run
-environment-network, environment-dns and environment-cluster-file (README,
-"Environments").
-EOF
-fi

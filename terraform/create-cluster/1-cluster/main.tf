@@ -1,13 +1,24 @@
 # Copyright (c) 2026 GitOps Manager, S.L.
 # SPDX-License-Identifier: Apache-2.0
 # -----------------------------------------------------------------------------
-# Stage 1 of 3: the GKE cluster, without nodes (2-nodepools adds them).
+# Stage 1: the GKE cluster, without nodes (2-nodepools adds them).
 #
-#   the cluster          in the client's existing VPC and subnet (VPC-native,
-#                        the subnet's secondary ranges for pods and services);
-#                        private nodes; the control plane reached through its
+#   the cluster          on its subnet in the one network (made by 0-network,
+#                        or the existing one the cluster file names),
+#                        VPC-native: pods on the subnet's secondary range.
+#                        The network may be in another project (Shared VPC):
+#                        it and the subnet are named by their full paths.
+#                        Private nodes; the control plane reached through its
 #                        DNS-based endpoint, which IAM guards, so a runner
 #                        needs no route into the VPC
+#   services             the subnet's secondary range the cluster file
+#                        names or stage 0-network made (<cluster>-services);
+#                        with none, GKE's own managed range (34.118.224.0/20)
+#   control plane        its private address comes from the cluster's subnet
+#                        (Private Service Connect), unless the cluster file
+#                        names a /28 of its own (master_cidr)
+#   pods per node        GKE's default, 110: each node takes a /24 of the
+#                        pods range
 #   no release channel   GitOps Manager upgrades the cluster (three times a
 #                        year), not GKE: node auto-upgrade is off below, which
 #                        a channel would not allow
@@ -32,6 +43,10 @@ locals {
     var.runtime.cost_label_name == "" ? {} : { (lower(var.runtime.cost_label_name)) = lower(var.runtime.cost_label_value) },
   )
   workload_pool = "${var.cluster.project}.svc.id.goog"
+
+  net        = var.cluster.network
+  network    = "projects/${local.net.project}/global/networks/${local.net.network}"
+  subnetwork = "projects/${local.net.project}/regions/${local.net.region}/subnetworks/${local.net.subnetwork}"
 }
 
 # The newest GKE version of the cluster file's minor in this location.
@@ -59,13 +74,25 @@ resource "google_project_iam_member" "nodes" {
   member  = "serviceAccount:${google_service_account.nodes.email}"
 }
 
+# Images kept in the shared services project's Artifact Registry (the example
+# app that core-stack's install deploys is pushed there): the nodes may pull
+# them. Nothing when the cluster is in the shared services project itself,
+# where the grant above already covers it.
+resource "google_project_iam_member" "nodes_shared_registry" {
+  count = var.runtime.secrets_project != var.cluster.project ? 1 : 0
+
+  project = var.runtime.secrets_project
+  role    = "roles/artifactregistry.reader"
+  member  = "serviceAccount:${google_service_account.nodes.email}"
+}
+
 # ------------------------------------------------------------------ cluster
 resource "google_container_cluster" "this" {
   name     = var.cluster.name
   location = var.cluster.location
 
-  network    = var.cluster.network.network
-  subnetwork = var.cluster.network.subnetwork
+  network    = local.network
+  subnetwork = local.subnetwork
 
   min_master_version = data.google_container_engine_versions.this.latest_master_version
 
@@ -82,13 +109,16 @@ resource "google_container_cluster" "this" {
   }
 
   ip_allocation_policy {
-    cluster_secondary_range_name  = var.cluster.network.pods_range
-    services_secondary_range_name = var.cluster.network.services_range
+    cluster_secondary_range_name = local.net.pods_range
+    # Null when the cluster file has no Services range: GKE's managed range.
+    services_secondary_range_name = local.net.services_range != "" ? local.net.services_range : null
   }
 
   private_cluster_config {
-    enable_private_nodes   = true
-    master_ipv4_cidr_block = var.cluster.network.master_cidr
+    enable_private_nodes = true
+    # Left out: the control plane's private address is taken from the
+    # cluster's subnet.
+    master_ipv4_cidr_block = local.net.master_cidr != "" ? local.net.master_cidr : null
   }
 
   control_plane_endpoints_config {
