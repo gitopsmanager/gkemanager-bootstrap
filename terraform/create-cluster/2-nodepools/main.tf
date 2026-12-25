@@ -61,8 +61,9 @@ resource "google_container_node_pool" "this" {
   node_count = each.value.count
 
   management {
-    auto_repair  = true
-    auto_upgrade = false
+    auto_repair = true
+    # Release-channel clusters require node auto-upgrade to be enabled.
+    auto_upgrade = true
   }
 
   node_config {
