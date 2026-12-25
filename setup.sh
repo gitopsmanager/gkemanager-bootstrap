@@ -121,9 +121,31 @@ ensure_role() {
   fi
 }
 
+# retry_iam <gcloud iam command...>: a service account made moments ago is not
+# always known to IAM yet, and a binding that names it is then refused with
+# "Service account ... does not exist". Try again for up to about a minute;
+# any other error is returned at once. Output is dropped, as at the call sites.
+retry_iam() {
+  local err attempt
+  err=$(mktemp)
+  for attempt in 1 2 3 4 5 6 7; do
+    if "$@" >/dev/null 2>"$err"; then
+      rm -f "$err"
+      return 0
+    fi
+    if ! grep -q 'Service account .* does not exist' "$err" || [ "$attempt" = 7 ]; then
+      cat "$err" >&2
+      rm -f "$err"
+      return 1
+    fi
+    echo "IAM does not know a service account just made yet; trying again in 10s ($attempt/6)" >&2
+    sleep 10
+  done
+}
+
 # grant <project> <member> <role>
 grant() {
-  gcloud projects add-iam-policy-binding "$1" --member "$2" --role "$3" --condition None >/dev/null
+  retry_iam gcloud projects add-iam-policy-binding "$1" --member "$2" --role "$3" --condition None
   echo "${2#serviceAccount:}: $3 in $1"
 }
 
@@ -184,11 +206,14 @@ fi
 # and nothing else about a cluster, and service accounts (the grant narrows
 # it to gom-* ones). Made here, once per project, by the operator: the create
 # only grants them.
+# GKE has no container.nodePools.* IAM permissions: node pool create, update
+# and delete are authorized by container.clusters.update, and get and list
+# by container.clusters.get (GKE "API permissions").
 say "Config Connector's custom roles"
 for p in $CLUSTER_PROJECTS; do
   ensure_role "$p" gomCnrmNodePools "GitOps Manager node pools" \
     "Config Connector on a GKE cluster: node pool calls only (gkemanager-bootstrap)" \
-    container.clusters.get,container.nodePools.create,container.nodePools.delete,container.nodePools.get,container.nodePools.list,container.nodePools.update,container.operations.get,container.operations.list
+    container.clusters.get,container.clusters.update,container.operations.get,container.operations.list
   ensure_role "$p" gomCnrmAppAccounts "GitOps Manager workload identities" \
     "Config Connector on a GKE cluster: service accounts and their IAM policies (gkemanager-bootstrap)" \
     iam.serviceAccounts.create,iam.serviceAccounts.delete,iam.serviceAccounts.get,iam.serviceAccounts.list,iam.serviceAccounts.update,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.setIamPolicy
@@ -260,8 +285,8 @@ bucket_grant() {
     echo "description: $4"
     echo "expression: '$5'"
   } > "$bucket_condition"
-  gcloud storage buckets add-iam-policy-binding "gs://$STATE_BUCKET" --member "serviceAccount:$1" \
-    --role "$2" --condition-from-file "$bucket_condition" >/dev/null
+  retry_iam gcloud storage buckets add-iam-policy-binding "gs://$STATE_BUCKET" --member "serviceAccount:$1" \
+    --role "$2" --condition-from-file "$bucket_condition"
   echo "${1%%@*}: $2 on gs://$STATE_BUCKET ($4)"
 }
 
@@ -323,13 +348,14 @@ if [ "${ENVIRONMENTS:-}" = 1 ]; then
   # the shared services project; its own log.
   grant "$NET_PROJECT" "serviceAccount:$shared_services_sa" roles/compute.networkAdmin
   grant "$NET_PROJECT" "serviceAccount:$shared_services_sa" roles/dns.admin
-  for r in roles/run.admin roles/cloudscheduler.admin roles/logging.logWriter; do
+  # Cloud Run checks that the deployer can read the runner image in Artifact Registry.
+  for r in roles/run.admin roles/cloudscheduler.admin roles/logging.logWriter roles/artifactregistry.reader; do
     grant "$SHARED_PROJECT" "serviceAccount:$shared_services_sa" "$r"
   done
   # It makes the certificate job, which runs as gom-lets-encrypt, and the
   # schedule, which starts the job as that account too.
-  gcloud iam service-accounts add-iam-policy-binding "$lets_encrypt_sa" --project "$SHARED_PROJECT" \
-    --role roles/iam.serviceAccountUser --member "serviceAccount:$shared_services_sa" >/dev/null
+  retry_iam gcloud iam service-accounts add-iam-policy-binding "$lets_encrypt_sa" --project "$SHARED_PROJECT" \
+    --role roles/iam.serviceAccountUser --member "serviceAccount:$shared_services_sa"
   echo "gom-shared-services: may make the job that runs as gom-lets-encrypt"
   bucket_grant "$shared_services_sa" roles/storage.objectAdmin shared-services \
     "shared-services/ only" \
@@ -350,8 +376,8 @@ if [ "${ENVIRONMENTS:-}" = 1 ]; then
     echo 'description: Only the zone certificates (<prefix>-dns-zone-certs)'
     echo "expression: 'resource.name.endsWith(\"-dns-zone-certs\") || resource.name.extract(\"/secrets/{secret}/versions/\").endsWith(\"-dns-zone-certs\")'"
   } > "$bucket_condition"
-  gcloud projects add-iam-policy-binding "$SHARED_PROJECT" --member "serviceAccount:$lets_encrypt_sa" \
-    --role roles/secretmanager.admin --condition-from-file "$bucket_condition" >/dev/null
+  retry_iam gcloud projects add-iam-policy-binding "$SHARED_PROJECT" --member "serviceAccount:$lets_encrypt_sa" \
+    --role roles/secretmanager.admin --condition-from-file "$bucket_condition"
   echo "gom-lets-encrypt: roles/secretmanager.admin in $SHARED_PROJECT (the zone certificates only)"
   # Each environment's lets-encrypt/ folder, and the names under
   # environments/ (it looks for every environment's request).
@@ -409,18 +435,20 @@ if [ "${RUNNER:-}" = 1 ]; then
   for r in roles/compute.networkAdmin roles/compute.networkUser roles/dns.admin; do
     grant "$NET_PROJECT" "serviceAccount:$runner_sa" "$r"
   done
-  gcloud storage buckets add-iam-policy-binding "gs://$STATE_BUCKET" --member "serviceAccount:$runner_sa" \
-    --role roles/storage.objectAdmin >/dev/null
+  # The bucket policy already holds the conditioned grants above, and gcloud
+  # refuses an unconditioned binding on such a policy unless told --condition=None.
+  retry_iam gcloud storage buckets add-iam-policy-binding "gs://$STATE_BUCKET" --member "serviceAccount:$runner_sa" \
+    --role roles/storage.objectAdmin --condition=None
   echo "gom-runner: roles/storage.objectAdmin on gs://$STATE_BUCKET"
   if gcloud iam service-accounts describe "$shared_services_sa" --project "$SHARED_PROJECT" >/dev/null 2>&1; then
     # The build deploys the worker pool that runs as the runner.
-    gcloud iam service-accounts add-iam-policy-binding "$runner_sa" --project "$SHARED_PROJECT" \
-      --role roles/iam.serviceAccountUser --member "serviceAccount:$shared_services_sa" >/dev/null
+    retry_iam gcloud iam service-accounts add-iam-policy-binding "$runner_sa" --project "$SHARED_PROJECT" \
+      --role roles/iam.serviceAccountUser --member "serviceAccount:$shared_services_sa"
     echo "gom-shared-services: may deploy the worker pool that runs as gom-runner"
     # The shared-services workflow, on the runner, starts a build that runs as
     # gom-shared-services.
-    gcloud iam service-accounts add-iam-policy-binding "$shared_services_sa" --project "$SHARED_PROJECT" \
-      --role roles/iam.serviceAccountUser --member "serviceAccount:$runner_sa" >/dev/null
+    retry_iam gcloud iam service-accounts add-iam-policy-binding "$shared_services_sa" --project "$SHARED_PROJECT" \
+      --role roles/iam.serviceAccountUser --member "serviceAccount:$runner_sa"
     echo "gom-runner: may start a build that runs as gom-shared-services"
   else
     echo "gom-shared-services does not exist yet: run this again with ENVIRONMENTS=1 and RUNNER=1 together"
