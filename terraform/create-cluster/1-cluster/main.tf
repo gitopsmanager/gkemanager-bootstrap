@@ -104,8 +104,9 @@ resource "google_container_cluster" "this" {
     oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
   }
 
+  # New GKE projects are blocked from UNSPECIFIED (no release channel).
   release_channel {
-    channel = "UNSPECIFIED"
+    channel = "REGULAR"
   }
 
   ip_allocation_policy {
