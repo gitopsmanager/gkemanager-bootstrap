@@ -73,8 +73,8 @@ resource "google_service_account_iam_member" "workload_identity" {
 }
 
 # ------------------------------------------------------------------ node pools
-# The role (setup.sh): container.clusters.get, container.nodePools.create,
-# delete, get, list and update, container.operations.get and list.
+# The role (setup.sh): container.clusters.get, container.clusters.update
+# (node pool create, update and delete), container.operations.get and list.
 resource "google_project_iam_member" "nodepools_project_role" {
   project = var.cluster.project
   role    = local.nodepools_role
