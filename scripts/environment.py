@@ -407,7 +407,7 @@ def load_shared(a, required=True):
         if not required:
             return None
         fail(f"No {a.shared_dir}/{SHARED_STEM}.json: the one network, its NAT, the resolver and the runner are "
-             f"described there (copy {a.shared_dir}/example.json)")
+             f"described there (copy {a.shared_dir}/examples/example.json)")
     shared = load_json(path, "Shared services file")
     errors = validate_shared(shared)
     if errors:
@@ -729,7 +729,7 @@ def cluster_spec(spec, shared, a, clusters, stem=None):
     if not cidr:
         fail(f"environments/{stem}.json has no network.cidr, so there is no range to take a block from. Give it "
              f"one (e.g. 10.81.0.0/16), or write clusters/{a.cluster}.json by hand, naming a subnet and a pods "
-             f"range that exist (clusters/example-gce-dev-gke1.json)")
+             f"range that exist (clusters/examples/example-gce-dev-gke1.json)")
     names = shared_network(shared)
     block = next_block(cidr, taken_ranges(clusters), a.block)
     nodes, pods = block_ranges(block)

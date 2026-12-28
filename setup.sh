@@ -499,8 +499,8 @@ if [ "${ENVIRONMENTS:-}" = 1 ] || [ "${RUNNER:-}" = 1 ]; then
   cat <<EOF
 
 From nothing (README, "Try it from nothing"): scripts/create-apps.sh stores
-the GitHub Apps; copy shared-services/example.json to
-shared-services/shared-services.json and environments/example-dev.json to
+the GitHub Apps; copy shared-services/examples/example.json to
+shared-services/shared-services.json and environments/examples/example-dev.json to
 environments/<environment>.json; then
   bash scripts/shared-services.sh apply       (or this again with SHARED_SERVICES=1)
 and, on the runner that makes: the workflows environment-dns, lets-encrypt and

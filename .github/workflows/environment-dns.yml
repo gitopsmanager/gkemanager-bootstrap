@@ -115,7 +115,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$ENVIRONMENT" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] || { echo "::error::Not an environment file name: $ENVIRONMENT (environments/<environment>.json)"; exit 1; }
-          [ -f "environments/$ENVIRONMENT.json" ] || { echo "::error::No environments/$ENVIRONMENT.json (copy environments/example-dev.json)"; exit 1; }
+          [ -f "environments/$ENVIRONMENT.json" ] || { echo "::error::No environments/$ENVIRONMENT.json (copy environments/examples/example-dev.json)"; exit 1; }
           case "$ACTION" in
             apply) ;;
             destroy)

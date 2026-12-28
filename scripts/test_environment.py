@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """
 Tests for scripts/environment.py and scripts/create_cluster.py, against the
-example files (shared-services/example.json, environments/example-dev.json,
-clusters/example-gce-dev-gke1.json).
+example files (shared-services/examples/example.json,
+environments/examples/example-dev.json, clusters/examples/example-gce-dev-gke1.json).
 
     python3 scripts/test_environment.py        (or: python3 -m unittest discover scripts)
 
@@ -27,11 +27,11 @@ sys.path.insert(0, HERE)
 import create_cluster  # noqa: E402
 import environment as env  # noqa: E402
 
-EXAMPLE = os.path.join(ROOT, "environments", "example-dev.json")
+EXAMPLE = os.path.join(ROOT, "environments", "examples", "example-dev.json")
 SCHEMA = os.path.join(ROOT, "environments", "environment.schema.json")
-EXAMPLE_SHARED = os.path.join(ROOT, "shared-services", "example.json")
+EXAMPLE_SHARED = os.path.join(ROOT, "shared-services", "examples", "example.json")
 SHARED_SCHEMA = os.path.join(ROOT, "shared-services", "shared-services.schema.json")
-EXAMPLE_CLUSTER = os.path.join(ROOT, "clusters", "example-gce-dev-gke1.json")
+EXAMPLE_CLUSTER = os.path.join(ROOT, "clusters", "examples", "example-gce-dev-gke1.json")
 
 RUNTIME = {"runner_image": "europe-west1-docker.pkg.dev/acme-shared/gom/runner:1",
            "runner_service_account": "gom-runner@acme-shared.iam.gserviceaccount.com",

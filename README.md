@@ -119,7 +119,7 @@ the zones and a runner as well, and replaces the first and fourth points here.
 
 ## The cluster file
 
-[`clusters/example-gce-dev-gke1.json`](clusters/example-gce-dev-gke1.json):
+[`clusters/examples/example-gce-dev-gke1.json`](clusters/examples/example-gce-dev-gke1.json):
 `name` (2-40 characters), `project`, `location` (a region for a regional
 cluster, or a zone), `zone_prefix`, `dns_zone`, `kubernetes_version`
 (major.minor; the newest patch in that location is used), `network`,
@@ -272,7 +272,7 @@ removes the network, the NAT and the runner.
 ### The two files
 
 **Shared services**, one file: `shared-services/shared-services.json`. Copy
-[`shared-services/example.json`](shared-services/example.json);
+[`shared-services/examples/example.json`](shared-services/examples/example.json);
 [`shared-services/shared-services.schema.json`](shared-services/shared-services.schema.json)
 describes it for editors.
 
@@ -299,7 +299,7 @@ describes it for editors.
 | `lets_encrypt` | The certificate job (a Cloud Run job, `<name>-lets-encrypt`) and its weekly start by Cloud Scheduler: it issues and renews each environment's wildcard certificate ("Let's Encrypt", below). Optional: `schedule` (a cron line in UTC, default `17 3 * * 1`: Mondays at 03:17). Left out of the file, it is off | No job: no certificates from here |
 
 **An environment**, one file each: `environments/<environment>.json`. Copy
-[`environments/example-dev.json`](environments/example-dev.json);
+[`environments/examples/example-dev.json`](environments/examples/example-dev.json);
 [`environments/environment.schema.json`](environments/environment.schema.json)
 describes it.
 
@@ -378,7 +378,7 @@ this repo:
    SHARED_PROJECT=acme-shared REGION=europe-west1 CLUSTER_PROJECTS="acme-dev" \
    NETWORK_PROJECT=acme-network ENVIRONMENTS=1 RUNNER=1 \
    RUNNER_IMAGE=ghcr.io/gitopsmanager/runner@sha256:<digest> \
-   CD_REPO=acme/continuous-deployment CORE_STACK_REF=v0.1.0-alpha.9 \
+   CD_REPO=acme/continuous-deployment CORE_STACK_REF=v0.1.0-alpha.10 \
    LETS_ENCRYPT_EMAIL=you@acme.com \
    bash setup.sh
    ```
@@ -410,9 +410,13 @@ this repo:
    the cluster files and records to your copy of this repo and reads your
    copy of core-stack: name both with `--record-repo`. All three are read
    from Secret Manager on the runner; no key is put on GitHub.
-3. **The two files**: copy the examples to
-   `shared-services/shared-services.json` and `environments/dev.json`, set
+3. **The two files**: copy `shared-services/examples/example.json` to
+   `shared-services/shared-services.json` and
+   `environments/examples/example-dev.json` to `environments/dev.json`, set
    your projects, domain and GitHub organization, and commit and push them.
+   The examples sit in a folder of their own so they are never taken for a
+   real environment or cluster: only the files directly in `environments/`
+   and `clusters/` count.
 4. **Shared services**: the network, the NAT, the resolver, the runner and
    the certificate job (`terraform/shared-services`).
 

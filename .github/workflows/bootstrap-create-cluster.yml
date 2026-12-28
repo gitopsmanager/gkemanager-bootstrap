@@ -33,7 +33,7 @@
 # exists is never rewritten, so a re-run uses it as it is. file_only stops
 # there (write, commit, create nothing), to edit the file before the create.
 # Without `environment` the file must exist, written by hand
-# (clusters/example-gce-dev-gke1.json).
+# (clusters/examples/example-gce-dev-gke1.json).
 #
 # Runs on a runner on Google Cloud with the label gom-gcp-long, as that
 # runner's service account, which may create clusters in the cluster's
@@ -166,7 +166,7 @@ jobs:
             exit 0
           fi
           if [ -z "$ENVIRONMENT" ]; then
-            echo "::error::No clusters/$CLUSTER.json. Run again with environment (the file is then written from environments/<environment>.json), or write the file by hand (clusters/example-gce-dev-gke1.json)"
+            echo "::error::No clusters/$CLUSTER.json. Run again with environment (the file is then written from environments/<environment>.json), or write the file by hand (clusters/examples/example-gce-dev-gke1.json)"
             exit 1
           fi
           [[ "$ENVIRONMENT" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] || { echo "::error::Not an environment file name: $ENVIRONMENT (environments/<environment>.json)"; exit 1; }

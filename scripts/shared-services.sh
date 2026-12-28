@@ -89,7 +89,7 @@ for tool in gcloud curl; do
   command -v "$tool" >/dev/null 2>&1 || { echo "error: $tool is not on the PATH" >&2; exit 1; }
 done
 [ -f shared-services/shared-services.json ] ||
-  { echo "error: no shared-services/shared-services.json (copy shared-services/example.json)" >&2; exit 1; }
+  { echo "error: no shared-services/shared-services.json (copy shared-services/examples/example.json)" >&2; exit 1; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

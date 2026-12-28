@@ -562,7 +562,10 @@ class WholeRun(unittest.TestCase):
         })
         self.assertIn("gom-runner-github-app", out)
         self.assertNotIn("global-cd-repo-secret", out)
-        self.assertIn("SHARED_SERVICES=1", out)
+        # What comes next: the two files, then shared services. Not setup.sh again.
+        self.assertIn("commit and push them", out)
+        self.assertIn("scripts/shared-services.sh apply", out)
+        self.assertNotIn("SHARED_SERVICES=1", out)
 
     def test_both_apps(self):
         fake = FakeRun()

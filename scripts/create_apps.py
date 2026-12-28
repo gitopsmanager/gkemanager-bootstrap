@@ -1125,8 +1125,11 @@ def main(argv=None) -> int:
         say("The record App is read from Secret Manager by this repo's workflows,")
         say("on the runner: there is no variable or secret to set on GitHub.")
     say()
-    say("Next step: setup.sh with SHARED_SERVICES=1, which makes the network and")
-    say("the runner (README, \"Try it from nothing\", step 3).")
+    say("Next (README, \"Try it from nothing\", steps 3 and 4): copy the two example")
+    say("files to shared-services/shared-services.json and")
+    say("environments/<environment>.json, set your values, and commit and push them.")
+    say("Then: bash scripts/shared-services.sh apply, which makes the network and the")
+    say("runner from those two files.")
     return 0
 
 

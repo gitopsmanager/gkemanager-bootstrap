@@ -24,7 +24,7 @@ sys.path.insert(0, HERE)
 import create_cluster  # noqa: E402
 import destroy_cluster as dc  # noqa: E402
 
-EXAMPLE_CLUSTER = os.path.join(ROOT, "clusters", "example-gce-dev-gke1.json")
+EXAMPLE_CLUSTER = os.path.join(ROOT, "clusters", "examples", "example-gce-dev-gke1.json")
 DISK = "projects/acme-dev/zones/europe-west1-b/disks/pvc-"
 
 

@@ -106,7 +106,7 @@ jobs:
           CONFIRM: ${{ inputs.confirm }}
         run: |
           set -euo pipefail
-          [ -f shared-services/shared-services.json ] || { echo "::error::No shared-services/shared-services.json (copy shared-services/example.json)"; exit 1; }
+          [ -f shared-services/shared-services.json ] || { echo "::error::No shared-services/shared-services.json (copy shared-services/examples/example.json)"; exit 1; }
           case "$ACTION" in
             apply) ;;
             destroy)

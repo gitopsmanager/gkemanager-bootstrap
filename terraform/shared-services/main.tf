@@ -216,7 +216,7 @@ resource "google_cloud_run_v2_worker_pool" "runner" {
 
   name                = "${var.shared.name}-runner"
   location            = var.shared.region
-  launch_stage        = "BETA"
+  launch_stage        = "GA"
   deletion_protection = false
   labels              = local.labels
 
