@@ -1,0 +1,318 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+# Destroy a GKE cluster that bootstrap-create-cluster.yml made, and what was
+# made for it: the create's stages, undone in reverse, from the same
+# clusters/<cluster>.json and the same states.
+#
+#   confirm must repeat the cluster's name, or nothing is even planned
+#   -> inside the cluster, while it is still there
+#      (scripts/destroy-cluster-kubernetes.sh): Argo CD's application
+#      controller stopped; every Service of type LoadBalancer deleted, and
+#      its load balancer with it; every namespace that holds a volume claim
+#      deleted, and the claims' disks with them
+#   -> 3-platform: the two Workload Identity grants (External Secrets,
+#      external-dns) and the cluster's Argo CD admin password in Secret
+#      Manager. What the stage put in the cluster goes with the cluster
+#   -> identity-cnrm: Config Connector's identity (cnrm-<cluster> and its
+#      grants)
+#   -> 1-cluster: deletion protection off, then the cluster (its node pools go
+#      with it, Config Connector's too), the node service account and its
+#      grants
+#   -> the DNS records external-dns on this cluster made, in the cluster's
+#      zone: those whose ownership record names this cluster, no others
+#   -> 0-network: the cluster's own subnet, when the create made it
+#   -> the cluster's states in the bucket, and clusters/<cluster>.json and
+#      its record in this repo: the name can be used again
+#
+# Disks behind volumes whose reclaim policy is Retain (the class
+# default-retain: the Elasticsearch volumes) are KEPT, as Retain means, and
+# listed in the run's summary with the command that deletes each. With
+# delete_retained_disks they are deleted too.
+#
+# Not touched, and named in the summary: the cluster's folder in the CD repo,
+# its stacks/<cluster>.json in the core-stack repo, the service accounts
+# Config Connector made for workloads (gom-*), and every secret but the Argo
+# CD admin password. An existing subnet the cluster file names (network.create
+# false) was not made here and is left.
+#
+# dry_run changes nothing: it shows what would go in the cluster, which disks
+# would be kept, the DNS records, and each stage's destroy plan.
+#
+# Safe to run again after a failure, and on a cluster already deleted by hand
+# (the console, or gcloud): what is gone is skipped, and the rest is removed.
+# Two runs for the same cluster, or a create and a destroy, queue.
+#
+# For the try-out from nothing (the README). GitOps Manager's GUI does not
+# start this workflow.
+#
+# Runs on the runner in Google Cloud (gom-gcp-long), as the create does, with
+# the same settings (.github/actions/settings) and the same identity. The
+# removal of the cluster file is committed as the GitHub App in Secret Manager
+# (gom-record-github-app). No GitHub variable or secret is needed.
+name: bootstrap-destroy-cluster
+
+run-name: "Destroy ${{ inputs.cluster }}${{ inputs.dry_run && ' (plan only)' || '' }} -- ${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      cluster:
+        description: "Cluster name: clusters/<cluster>.json"
+        required: true
+        type: string
+      confirm:
+        description: "The cluster's name again, as typed above. The cluster and what it holds are deleted for good"
+        required: true
+        type: string
+      delete_retained_disks:
+        description: "Also delete the disks of volumes whose reclaim policy is Retain (Elasticsearch's data). Off: they are kept and listed"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Show what would be deleted and kept; change nothing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# The create's group: a create and a destroy of one cluster never overlap.
+concurrency:
+  group: create-cluster-${{ inputs.cluster }}
+  cancel-in-progress: false
+
+env:
+  TFVARS: build/create-cluster/create.auto.tfvars.json
+  MODE: ${{ inputs.dry_run && 'plan' || 'apply' }}
+
+jobs:
+  destroy:
+    runs-on: gom-gcp-long
+    timeout-minutes: 110
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v7
+
+      - name: Check the inputs
+        env:
+          CLUSTER: ${{ inputs.cluster }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          [[ "$CLUSTER" =~ ^[a-z][a-z0-9-]{0,38}[a-z0-9]$ ]] || { echo "::error::Not a GKE cluster name: $CLUSTER"; exit 1; }
+          [ "$CONFIRM" = "$CLUSTER" ] || { echo "::error::To destroy, confirm must be the cluster's name again ($CLUSTER)"; exit 1; }
+          [ -f "clusters/$CLUSTER.json" ] || { echo "::error::No clusters/$CLUSTER.json: the destroy reads the cluster's project, location and network from it"; exit 1; }
+
+      - name: Settings
+        uses: ./.github/actions/settings
+        with:
+          require: CREATE_CLUSTER_STATE_BUCKET,SECRETS_PROJECT,CD_REPO
+
+      - name: Install Terraform
+        # Pinned: must match the other Terraform runs.
+        shell: bash
+        run: bash scripts/install_terraform.sh 1.17.1
+
+      - name: Tools
+        run: |
+          set -euo pipefail
+          command -v gke-gcloud-auth-plugin >/dev/null || sudo apt-get install -y -qq google-cloud-cli-gke-gcloud-auth-plugin >/dev/null
+          terraform version
+          gcloud --version | head -1
+          kubectl version --client 2>/dev/null | head -1
+          python3 --version
+
+      # The create's variables, from the same file. No core-stack checkout:
+      # nothing is installed, and the chart's path is only read by an apply.
+      - name: Validate the cluster file
+        id: prepare
+        env:
+          CLUSTER: ${{ inputs.cluster }}
+        run: |
+          set -euo pipefail
+          runtime=$(python3 -c 'import json, os; print(json.dumps({
+            "secrets_project": os.environ["SECRETS_PROJECT"],
+            "dns_project": os.environ["DNS_PROJECT"],
+            "cd_repo_url": "https://github.com/" + os.environ["CD_REPO"] + ".git",
+            "core_stack_dir": "",
+            "cost_label_name": os.environ.get("COST_LABEL_NAME", ""),
+            "cost_label_value": os.environ.get("COST_LABEL_VALUE", ""),
+          }))')
+          python3 scripts/create_cluster.py prepare --cluster "$CLUSTER" --runtime "$runtime" --destroy
+
+      # A cluster already deleted by hand is not an error: what was made
+      # around it is still removed.
+      - name: Is the cluster there
+        id: cluster
+        env:
+          CLUSTER: ${{ inputs.cluster }}
+          PROJECT: ${{ steps.prepare.outputs.project }}
+          LOCATION: ${{ steps.prepare.outputs.location }}
+        run: |
+          set -euo pipefail
+          found=$(gcloud container clusters list --project "$PROJECT" --filter "name=$CLUSTER" --format "value(location)")
+          if printf '%s\n' "$found" | grep -qx "$LOCATION"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "$CLUSTER is in $PROJECT ($LOCATION)."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "$CLUSTER is not in $PROJECT ($LOCATION): already deleted. What was made around it is removed." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # While the cluster is there: its load balancers and its volumes' disks
+      # are removed by the cluster itself, which a deleted cluster cannot do.
+      - name: Load balancers and volumes
+        if: ${{ steps.cluster.outputs.exists == 'true' }}
+        env:
+          CLUSTER: ${{ inputs.cluster }}
+          PROJECT: ${{ steps.prepare.outputs.project }}
+          LOCATION: ${{ steps.prepare.outputs.location }}
+          DELETE_RETAINED_DISKS: ${{ inputs.delete_retained_disks }}
+        run: |
+          set -euo pipefail
+          bash scripts/destroy-cluster-kubernetes.sh "$PROJECT" "$LOCATION" "$CLUSTER" "$MODE"
+          kept=build/destroy-cluster/kept-disks.txt
+          if [ "$MODE" = apply ] && [ -s "$kept" ]; then
+            # Kept beside the states until the run that finishes: a later run
+            # cannot ask a deleted cluster which disks were its own.
+            gcloud storage cp "$kept" "gs://$STATE_BUCKET/projects/$PROJECT/clusters/$CLUSTER/destroy/kept-disks.txt" >/dev/null
+          fi
+          if [ "$MODE" = plan ] && [ -s "$kept" ]; then
+            { echo "Disks that would be KEPT (reclaim policy Retain); delete_retained_disks deletes them too:"; echo; sed 's/^/    /' "$kept"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Only what the stage made in Google Cloud. Its namespaces, secrets and
+      # Argo CD are in the cluster and go with it; the namespaces are marked
+      # never to be destroyed, so the stage is not destroyed whole.
+      - name: 3-platform
+        env:
+          PLAN_TARGETS: >-
+            google_secret_manager_secret_version.argocd_admin
+            google_secret_manager_secret.argocd_admin
+            google_project_iam_member.eso_secrets
+            google_project_iam_member.external_dns
+        run: bash scripts/destroy-cluster-stage.sh 3-platform "${{ steps.prepare.outputs.project }}" "${{ inputs.cluster }}" "$STATE_BUCKET" "$MODE" "$TFVARS"
+
+      # Before 1-cluster: it reads the node service account, which goes there.
+      - name: identity-cnrm
+        env:
+          STAGE_DIR: terraform/cluster-identities/cnrm
+        run: bash scripts/destroy-cluster-stage.sh identity-cnrm "${{ steps.prepare.outputs.project }}" "${{ inputs.cluster }}" "$STATE_BUCKET" "$MODE" "$TFVARS"
+
+      # Terraform refuses to delete a cluster whose state says
+      # deletion_protection: an apply of that one change, to the cluster
+      # alone, and refused if it would delete or replace anything.
+      - name: 1-cluster, deletion protection off
+        if: ${{ !inputs.dry_run && steps.cluster.outputs.exists == 'true' }}
+        env:
+          CLUSTER: ${{ inputs.cluster }}
+          PROJECT: ${{ steps.prepare.outputs.project }}
+          TF_VAR_deletion_protection: "false"
+          PLAN_TARGETS: google_container_cluster.this
+          NO_DESTROY: "1"
+        run: |
+          set -euo pipefail
+          if ! gcloud storage ls "gs://$STATE_BUCKET/projects/$PROJECT/clusters/$CLUSTER/1-cluster/default.tfstate" >/dev/null 2>&1; then
+            echo "::error::$CLUSTER exists but has no 1-cluster state in gs://$STATE_BUCKET: it was not made by the create, or its state was removed. Delete it by hand (gcloud container clusters delete), then run this again"
+            exit 1
+          fi
+          bash scripts/run_terraform_stage.sh 1-cluster "$PROJECT" "$CLUSTER" "$STATE_BUCKET" apply "$TFVARS"
+
+      - name: 1-cluster
+        env:
+          TF_VAR_deletion_protection: "false"
+        run: bash scripts/destroy-cluster-stage.sh 1-cluster "${{ steps.prepare.outputs.project }}" "${{ inputs.cluster }}" "$STATE_BUCKET" "$MODE" "$TFVARS"
+
+      # external-dns removes its own records only while it runs. What is left
+      # in the cluster's zone under this cluster's name as owner is removed
+      # here; a record of another cluster on the same zone is never touched.
+      - name: DNS records
+        env:
+          CLUSTER: ${{ inputs.cluster }}
+          DNS_ZONE: ${{ steps.prepare.outputs.dns_zone }}
+          ZONE_PROJECT: ${{ steps.prepare.outputs.dns_project }}
+        run: |
+          set -euo pipefail
+          gcloud dns managed-zones list --project "$ZONE_PROJECT" --format json > "$RUNNER_TEMP/managed-zones.json"
+          zones=$(python3 scripts/destroy_cluster.py zones --managed-zones "$RUNNER_TEMP/managed-zones.json" --dns-zone "$DNS_ZONE")
+          [ -n "$zones" ] || { echo "No zone $DNS_ZONE in $ZONE_PROJECT: no records to remove."; exit 0; }
+          for zone in $zones; do
+            gcloud dns record-sets list --zone "$zone" --project "$ZONE_PROJECT" --format json > "$RUNNER_TEMP/$zone.records.json"
+            found=0
+            while IFS=$'\t' read -r name type; do
+              [ -n "$name" ] || continue
+              found=1
+              if [ "$MODE" = plan ]; then
+                echo "$zone: would delete $name $type"
+              else
+                echo "$zone: deleting $name $type"
+                gcloud dns record-sets delete "$name" --type "$type" --zone "$zone" --project "$ZONE_PROJECT" --quiet >/dev/null
+              fi
+            done < <(python3 scripts/destroy_cluster.py owned-records --record-sets "$RUNNER_TEMP/$zone.records.json" --owner "$CLUSTER")
+            [ "$found" = 1 ] || echo "$zone: no records of $CLUSTER"
+          done
+
+      # The cluster's own subnet; nothing when the file names one that
+      # existed (network.create false).
+      - name: 0-network
+        run: bash scripts/destroy-cluster-stage.sh 0-network "${{ steps.prepare.outputs.project }}" "${{ inputs.cluster }}" "$STATE_BUCKET" "$MODE" "$TFVARS"
+
+      # Everything is gone: the states (2-nodepools' too, whose pool went with
+      # the cluster) and the cluster's files. A later create of the same name
+      # starts from nothing.
+      - name: The states and the cluster's files
+        if: ${{ !inputs.dry_run }}
+        env:
+          CLUSTER: ${{ inputs.cluster }}
+          PROJECT: ${{ steps.prepare.outputs.project }}
+        run: |
+          set -euo pipefail
+          folder="gs://$STATE_BUCKET/projects/$PROJECT/clusters/$CLUSTER"
+          kept=$(gcloud storage cat "$folder/destroy/kept-disks.txt" 2>/dev/null || true)
+          if gcloud storage ls "$folder/" >/dev/null 2>&1; then
+            gcloud storage rm --recursive "$folder/" >/dev/null
+            echo "Removed $folder/"
+          fi
+          rm -f "clusters/$CLUSTER.json" "clusters/$CLUSTER.outputs.json"
+          {
+            echo "Destroyed $CLUSTER."
+            echo
+            if [ -n "$kept" ]; then
+              echo "Disks KEPT (reclaim policy Retain). They go on costing until you delete them:"
+              echo
+              printf '%s\n' "$kept" | sed 's/^/    /'
+              echo
+            fi
+            echo "Not touched: the folder $CLUSTER/ in $CD_REPO, stacks/$CLUSTER.json in the core-stack repo, the service accounts Config Connector made for workloads (gom-*), and the secrets other than the Argo CD admin password."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Made here, not earlier: an App token lasts an hour.
+      - name: Token for this repo
+        id: record_app
+        if: ${{ !inputs.dry_run }}
+        uses: ./.github/actions/app-token
+        with:
+          repositories: ${{ github.event.repository.name }}
+
+      # As the create commits the file and its record: through a pull request
+      # squash-merged with retries (gitopsmanager/Auto-Commit-Squash-Merge).
+      - name: Commit the removal of the cluster's files
+        if: ${{ !inputs.dry_run }}
+        uses: gitopsmanager/Auto-Commit-Squash-Merge@v2
+        with:
+          token: ${{ steps.record_app.outputs.token }}
+          repo_owner: ${{ github.repository_owner }}
+          repo_name: ${{ github.event.repository.name }}
+          path: .
+          repo_path_rel: clusters
+          cluster: ${{ inputs.cluster }}
+          skip_if_unchanged: "true"
+          push_auth: token
+          commit_message: "Destroyed GKE cluster ${{ inputs.cluster }} (run ${{ github.run_id }})"
+
+      # After a cancel, as in bootstrap-create-cluster.yml: Terraform has been
+      # asked to stop gracefully; this waits for it.
+      - name: Stop Terraform gracefully
+        if: cancelled()
+        timeout-minutes: 45
+        run: bash scripts/run_terraform_stage.sh --stop

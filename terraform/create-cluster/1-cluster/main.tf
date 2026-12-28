@@ -173,8 +173,10 @@ resource "google_container_cluster" "this" {
     }
   }
 
-  resource_labels     = local.labels
-  deletion_protection = true
+  resource_labels = local.labels
+  # On, always, but for the cluster's destroy, which turns it off just before
+  # it deletes the cluster (bootstrap-destroy-cluster.yml).
+  deletion_protection = var.deletion_protection
 
   lifecycle {
     # Versions move by the upgrade, not by a re-run of the create; the default

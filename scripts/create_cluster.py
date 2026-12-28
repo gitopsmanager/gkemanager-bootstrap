@@ -11,7 +11,9 @@ Steps of bootstrap-create-cluster.yml (GKE) that are not Terraform.
                overlaps another cluster file's. The file's optional
                maintenance (when GKE may upgrade the cluster by itself) is
                filled in with its defaults and worked out as the window
-               stage 1-cluster sets
+               stage 1-cluster sets. --destroy: the same variables for
+               bootstrap-destroy-cluster.yml; an overlap with another
+               cluster file does not stop a destroy
 
 The file's network is one of two shapes. create true: the cluster's subnet and
 pods range are made by the create (stage 0-network) on a block of the
@@ -331,7 +333,7 @@ def cmd_prepare(a):
         for e in errors:
             print(f"::error::clusters/{a.cluster}.json: {e}")
         sys.exit(1)
-    clashes = block_clashes(spec, other_cluster_files(a.clusters_dir, a.cluster))
+    clashes = [] if getattr(a, "destroy", False) else block_clashes(spec, other_cluster_files(a.clusters_dir, a.cluster))
     if clashes:
         fail(f"clusters/{a.cluster}.json: its block {spec['network'].get('block')} overlaps the ranges of "
              f"{', '.join('clusters/' + c for c in clashes)}. Two clusters cannot share addresses: give one of "
@@ -363,7 +365,8 @@ def cmd_prepare(a):
     with open(os.path.join(a.out, "create.auto.tfvars.json"), "w", encoding="utf-8") as f:
         json.dump({"cluster": spec, "runtime": runtime}, f, indent=2)
     gh_output(project=spec["project"], location=spec["location"], network_create=str(net["create"]).lower(),
-              network_project=net["project"])
+              network_project=net["project"], dns_zone=str(spec["dns_zone"]).rstrip("."),
+              dns_project=runtime.get("dns_project", ""))
     print(f"{a.cluster}: {spec['project']} {spec['location']}, Kubernetes {spec['kubernetes_version']}, "
           f"pools {', '.join(spec['node_pools'])}")
     m = spec["maintenance"]
@@ -405,6 +408,7 @@ def main():
     s.add_argument("--clusters-dir", default="clusters")
     s.add_argument("--runtime", required=True, help="JSON object of values from the workflow")
     s.add_argument("--out", default="build/create-cluster")
+    s.add_argument("--destroy", action="store_true", help="the variables for a destroy (the same ones)")
     s.set_defaults(fn=cmd_prepare)
     s = sub.add_parser("register")
     s.add_argument("--cluster", required=True)

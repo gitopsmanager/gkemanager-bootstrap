@@ -20,8 +20,12 @@
 #
 # PLAN_DESTROY=1: the plan is of the removal of everything in the state
 # (terraform plan -destroy); the mode stays plan or apply, and apply applies
-# that plan. Only the environment workflows set it; the create never does.
-# Unset, nothing changes.
+# that plan. The environment workflows and the cluster's destroy set it; the
+# create never does. Unset, nothing changes.
+#
+# PLAN_TARGETS, when set, is the resource addresses the plan is kept to,
+# separated by spaces (terraform plan -target, one each). Only the cluster's
+# destroy sets it (bootstrap-destroy-cluster.yml). Unset, nothing changes.
 #
 # NO_DESTROY=1: the plan is refused, before anything is applied, when it would
 # delete or replace anything (an identity update may add and change, never
@@ -131,6 +135,7 @@ dir="${STAGE_DIR:-terraform/create-cluster/$stage}"
 case "$mode" in plan|apply) ;; *) echo "::error::mode must be plan or apply"; exit 1 ;; esac
 plan_args=()
 [ "${PLAN_DESTROY:-}" != 1 ] || plan_args=(-destroy)
+for target in ${PLAN_TARGETS:-}; do plan_args+=("-target=$target"); done
 
 cp "$tfvars" "$dir/create.auto.tfvars.json"
 key="${STATE_KEY:-projects/$project/clusters/$cluster/$stage}"

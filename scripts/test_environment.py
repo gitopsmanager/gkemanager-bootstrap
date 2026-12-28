@@ -1559,7 +1559,9 @@ class Prepare(Refusing):
         self.prepare(created_cluster())
         with open(path, encoding="utf-8") as f:
             self.assertEqual(f.read().splitlines(), ["project=acme-dev", "location=europe-west1",
-                                                     "network_create=true", "network_project=acme-network"])
+                                                     "network_create=true", "network_project=acme-network",
+                                             # For the cluster's destroy: where its DNS records are.
+                                             "dns_zone=dev.gcp.acme.com", "dns_project="])
 
 
 # ------------------------------------------------------------- command line

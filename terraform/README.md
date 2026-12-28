@@ -31,7 +31,12 @@ that network; state `environments/<name>/dns`, variables `environment` and
 `runtime` written by `scripts/environment.py tfvars`). They run through
 `scripts/run_terraform_stage.sh` with two switches of its own that the create
 never sets: `STATE_KEY` (the state's prefix) and `PLAN_DESTROY=1` (the plan is
-a destroy). And `lets-encrypt` (the zone's wildcard certificate into Secret
+a destroy). `bootstrap-destroy-cluster.yml` destroys a cluster's states in
+reverse through the same script (`scripts/destroy-cluster-stage.sh`), with
+`PLAN_DESTROY=1` and, for `3-platform`, `PLAN_TARGETS` (only what the stage
+made in Google Cloud: its namespaces are never destroyed, and go with the
+cluster). `1-cluster`'s `deletion_protection` variable is true but for that
+workflow, which sets it false just before the delete. And `lets-encrypt` (the zone's wildcard certificate into Secret
 Manager, state `environments/<name>/lets-encrypt`), the port of
 eksmanager-bootstrap's module of that name: the certificate job runs it
 (`scripts/lets-encrypt-job.sh`, in Cloud Run), not a workflow.

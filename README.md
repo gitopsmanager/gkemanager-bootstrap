@@ -714,13 +714,10 @@ margin, a look now and then is enough for a try-out.
 
 In reverse, and each step refuses when something still depends on it:
 
-1. **The clusters.** There is no workflow for this yet: delete the cluster
-   in the console or with `gcloud container clusters delete`, then its own
-   subnet (`gcloud compute networks subnets delete <cluster> --region <region>
-   --project <network project>`), and remove `clusters/<cluster>.json` and
-   its record from the repo. The cluster's Terraform states stay in the
-   bucket; a later create of the same name would trip over them, so use a
-   new name or remove that folder.
+1. **The clusters: bootstrap-destroy-cluster**, for each, with `cluster` and
+   `confirm` (the cluster's name again). It undoes the create in reverse
+   ("Destroying a cluster", below). Try `dry_run` first: it shows what would
+   be deleted and what would be kept, and changes nothing.
 2. **environment-dns** with `action: destroy`, for each environment. Refused
    while a `clusters/*.json` still uses the zone, or a zone still holds
    records other than its own NS and SOA.
@@ -739,7 +736,59 @@ zone the file names is never touched), and takes its part out of the record.
 `force` goes on in spite of a refusal: for DNS it first deletes the records
 left in the zones. `dry_run` shows the destroy plan. The certificate's
 secret is kept (`prevent_destroy`): delete it by hand if you mean to.
-Afterwards remove the NS records from the parent zone. What `setup.sh` made
+Afterwards remove the NS records from the parent zone.
+
+#### Destroying a cluster
+
+**bootstrap-destroy-cluster** deletes a cluster the create made, and what
+was made for it. It is for this try-out; GitOps Manager's GUI does not start
+it. Nothing is asked again once it runs, and none of it can be undone.
+
+| Input | |
+|---|---|
+| `cluster` | The cluster's name: `clusters/<cluster>.json` |
+| `confirm` | The name again. Anything else, and the run stops before it plans anything |
+| `delete_retained_disks` | Off: disks behind volumes with reclaim policy Retain are kept and listed. On: they are deleted too |
+| `dry_run` | Shows what would be deleted and kept, the DNS records, and each stage's destroy plan; changes nothing |
+
+In this order:
+
+1. **Inside the cluster**, while it is still there. Argo CD's application
+   controller is stopped, so nothing deleted is put back from the CD repo.
+   Every Service of type LoadBalancer is deleted, and its load balancer with
+   it. Every namespace that holds a volume claim is deleted with all that is
+   in it (a claim comes back while what uses it is still running), and the
+   claims' disks with them. The run waits, up to 20 minutes, until they are
+   gone, and stops without deleting the cluster if they are not.
+2. **`3-platform`'s part in Google Cloud**: the two Workload Identity grants
+   and the cluster's Argo CD admin password in Secret Manager.
+3. **Config Connector's identity** (`cnrm-<cluster>` and its grants).
+4. **The cluster**: deletion protection off, then the cluster with every node
+   pool, the node service account and its grants.
+5. **The DNS records** external-dns on this cluster made in the cluster's
+   zone: those whose ownership record names this cluster. Another cluster's
+   records on the same zone, and records made by hand, are left.
+6. **The cluster's own subnet**, when the create made it.
+7. **The states** in the bucket, and `clusters/<cluster>.json` and its record
+   in this repo. The name can be used again.
+
+**Disks that are kept.** A volume of the class `default-retain` (the
+Elasticsearch volumes ask for it) keeps its disk when its claim goes, and
+when the cluster goes: that is what Retain means. The run's summary lists
+each kept disk with its size and the `gcloud compute disks delete` command
+for it. They cost money until you delete them. With `delete_retained_disks`
+the run deletes them itself, by setting each such volume to Delete before its
+claim goes.
+
+**Not touched**, and named in the summary: the cluster's folder in the CD
+repo, `stacks/<cluster>.json` in the core-stack repo, the service accounts
+Config Connector made for workloads (`gom-*`), and every secret but the Argo
+CD admin password.
+
+Safe to run again after a failure. A cluster already deleted by hand is not
+an error: what is gone is skipped and the rest is removed.
+
+What `setup.sh` made
 (the bucket, the registry, the service accounts, the settings, the Shared
 VPC attachment)
 and the three GitHub Apps stay until you remove them by hand; none has a

@@ -63,3 +63,9 @@ variable "runtime" {
     cost_label_value = string
   })
 }
+
+variable "deletion_protection" {
+  description = "Terraform refuses to delete the cluster while this is true. Only bootstrap-destroy-cluster.yml sets it false (TF_VAR_deletion_protection), just before the delete."
+  type        = bool
+  default     = true
+}
