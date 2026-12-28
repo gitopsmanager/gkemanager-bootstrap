@@ -763,6 +763,10 @@ def cluster_spec(spec, shared, a, clusters, stem=None):
             "system": {"machine_type": a.system_machine_type, "count": a.node_count, "disk_size": 100},
             "general": {"machine_type": a.general_machine_type, "count": a.node_count, "disk_size": 150},
         },
+        # When GKE may upgrade the cluster by itself (UTC): the defaults,
+        # written out to be changed.
+        "maintenance": {k: (list(v) if isinstance(v, list) else v)
+                        for k, v in create_cluster.MAINTENANCE_DEFAULTS.items()},
         "global_namespaces": ["argocd", "monitoring"],
     }
 

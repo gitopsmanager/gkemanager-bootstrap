@@ -34,9 +34,9 @@ written and committed first ("Try it from nothing", step 7).
 | Stage | Creates |
 |---|---|
 | `0-network` | Only when the cluster file says `network.create: true` (a file the create wrote from an environment): the cluster's own subnet in the one network, with its pods range, on the file's block. Otherwise nothing |
-| `1-cluster` | The cluster in your VPC and subnet (VPC-native), private nodes, the control plane's DNS-based endpoint, Workload Identity, no release channel (GitOps Manager upgrades it), and a node service account with only logging, monitoring and image-pull roles (image pull also in the shared services project, where the example app's image is kept) |
+| `1-cluster` | The cluster in your VPC and subnet (VPC-native), private nodes, the control plane's DNS-based endpoint, Workload Identity, the REGULAR release channel with a maintenance window ("GKE's own upgrades", below), and a node service account with only logging, monitoring and image-pull roles (image pull also in the shared services project, where the example app's image is kept) |
 | `identity-cnrm` | Config Connector's own identity (`terraform/cluster-identities/cnrm`): the service account `cnrm-<cluster>`, its Workload Identity binding for `cnrm-system/cnrm-controller-manager-nodepools`, node pool calls through a custom role and actAs on the node service account only, `gom-*` service accounts through a conditioned custom role, and project IAM changes limited to a fixed list of roles. Never deleted or replaced by a run |
-| `2-nodepools` | The bootstrap pool only: one node per zone, the size of the file's `general` pool, labelled `sku=general` (Traefik runs on `sku=general`), Workload Identity metadata, auto-repair on and auto-upgrade off |
+| `2-nodepools` | The bootstrap pool only: one node per zone, the size of the file's `general` pool, labelled `sku=general` (Traefik runs on `sku=general`), Workload Identity metadata, auto-repair and auto-upgrade on (GKE keeps the nodes patched, in the cluster's maintenance window) |
 | `3-platform` | StorageClasses `default-retain` and `default` (as on EKS and AKS); the cluster file's namespaces; the Argo CD admin password in Secret Manager (`<cluster>-argocd-admin-secret`); Workload Identity grants (External Secrets may read the shared services project's secrets, external-dns may manage the Cloud DNS zone); Argo CD from core-stack, and its `infra` project |
 
 Then it records the cluster in `clusters/<name>.outputs.json` (project,
@@ -138,6 +138,38 @@ block overlaps another cluster file's.
 Optional: `dns_project`, the project the Cloud DNS zone is in, where the
 create grants external-dns its role. Left out, it is the setting
 `DNS_PROJECT` (default `SECRETS_PROJECT`), as before.
+
+### GKE's own upgrades
+
+The cluster is in GKE's REGULAR release channel, and GKE upgrades it by
+itself: patches of the control plane and the nodes, and the next Kubernetes
+minor when the channel moves to it. `maintenance` says when, and how much.
+A file the create writes holds the defaults, to be changed; a file without
+the key gets the same:
+
+```json
+"maintenance": { "days": ["SA"], "start_utc": "00:00", "hours": 8, "minor_upgrades": true }
+```
+
+| Key | What it is |
+|---|---|
+| `days` | The days a window opens on: `MO` `TU` `WE` `TH` `FR` `SA` `SU`, one or more |
+| `start_utc` | When it opens, `HH:MM` |
+| `hours` | How long it stays open, 4 to 24. GKE takes no window shorter than 4 hours, and asks for 48 hours of windows in any 92 days: one day a week is enough |
+| `minor_upgrades` | `true`: GKE also moves the cluster to the next Kubernetes minor. `false`: patches only, and the minor moves when you upgrade it, or when it reaches its end of support, where GKE moves it regardless |
+
+- **The times are UTC, and so are the days.** `SA` at `00:00` is Friday
+  evening in the Americas and Saturday morning in Asia: choose the day and
+  hour by your own clock.
+- **Node pools follow the cluster's window**, the ones core-stack's
+  `nodepools` component makes included.
+- **What does not wait for the window:** an upgrade you start yourself,
+  control plane repairs, and what Google does for a critical security fix or
+  at a version's end of support.
+- **An upgrade that outlasts the window** is paused where GKE can, and goes
+  on in the next.
+- **To change it,** edit the file and run **bootstrap-create-cluster**
+  again: the cluster is updated in place.
 
 ## Try it from nothing
 

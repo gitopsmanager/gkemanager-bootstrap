@@ -19,9 +19,14 @@
 #                        names a /28 of its own (master_cidr)
 #   pods per node        GKE's default, 110: each node takes a /24 of the
 #                        pods range
-#   no release channel   GitOps Manager upgrades the cluster (three times a
-#                        year), not GKE: node auto-upgrade is off below, which
-#                        a channel would not allow
+#   release channel      REGULAR: GKE keeps the control plane and the nodes
+#                        patched (node auto-upgrade is on, 2-nodepools)
+#   maintenance          GKE upgrades by itself only in the cluster file's
+#                        window (maintenance: days, start_utc, hours; UTC;
+#                        Saturdays unless the file says). minor_upgrades
+#                        false keeps it to patches: the Kubernetes minor then
+#                        moves when it is upgraded by hand, or at the minor's
+#                        end of support
 #   Workload Identity    <project>.svc.id.goog: pods act as Google identities
 #                        (External Secrets, external-dns; 3-platform grants)
 #   node service account minimal: logs, metrics, image pulls; not the
@@ -137,6 +142,33 @@ resource "google_container_cluster" "this" {
     }
     http_load_balancing {
       disabled = false
+    }
+  }
+
+  # When GKE may upgrade the cluster by itself: its channel's patches, and
+  # the next minor. Node pools follow the cluster's window. An upgrade started
+  # by hand does not wait for it, and Google may act outside it for a critical
+  # fix or at a version's end of support.
+  maintenance_policy {
+    recurring_window {
+      start_time = var.cluster.maintenance.start_time
+      end_time   = var.cluster.maintenance.end_time
+      recurrence = var.cluster.maintenance.recurrence
+    }
+
+    # minor_upgrades false: patches only. The exclusion follows the cluster's
+    # minor to its end of support, so it has no date to keep; a release
+    # channel is what allows its scope.
+    dynamic "maintenance_exclusion" {
+      for_each = var.cluster.maintenance.minor_upgrades ? [] : [1]
+      content {
+        exclusion_name = "no-minor-upgrades"
+        start_time     = "2026-01-01T00:00:00Z"
+        exclusion_options {
+          scope             = "NO_MINOR_UPGRADES"
+          end_time_behavior = "UNTIL_END_OF_SUPPORT"
+        }
+      }
     }
   }
 

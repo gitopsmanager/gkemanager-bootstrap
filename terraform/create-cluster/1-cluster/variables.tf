@@ -40,6 +40,15 @@ variable "cluster" {
       spot         = bool
     }))
     global_namespaces = list(string)
+    # The cluster file's maintenance (or its defaults), worked out by prepare
+    # as GKE takes a window: the first opening and the weekly recurrence, in
+    # UTC.
+    maintenance = object({
+      start_time     = string
+      end_time       = string
+      recurrence     = string
+      minor_upgrades = bool
+    })
   })
 }
 

@@ -1048,7 +1048,11 @@ class ClusterFile(Refusing):
                         "services_cidr": "10.81.4.0/22"},
             "node_pools": {"system": {"machine_type": "e2-standard-4", "count": 1, "disk_size": 100},
                            "general": {"machine_type": "e2-standard-8", "count": 1, "disk_size": 150}},
+            "maintenance": {"days": ["SA"], "start_utc": "00:00", "hours": 8, "minor_upgrades": True},
             "global_namespaces": ["argocd", "monitoring"]})
+        # Its own copy: changing a written file's days never changes the defaults.
+        cluster["maintenance"]["days"].append("SU")
+        self.assertEqual(create_cluster.MAINTENANCE_DEFAULTS["days"], ["SA"])
 
     def test_top_level_keys_of_the_example_cluster(self):
         shipped = shipped_cluster()
@@ -1163,6 +1167,73 @@ class LetsEncrypt(Refusing):
 
 
 # ----------------------------------------------------------- create_cluster
+class ClusterMaintenance(unittest.TestCase):
+    """When GKE may upgrade a cluster by itself (scripts/create_cluster.py)."""
+
+    def test_the_shipped_example_holds_the_defaults(self):
+        self.assertEqual(shipped_cluster()["maintenance"], create_cluster.MAINTENANCE_DEFAULTS)
+
+    def test_a_file_without_it_is_valid_and_gets_the_defaults(self):
+        cluster = shipped_cluster()
+        del cluster["maintenance"]
+        self.assertEqual(create_cluster.validate(cluster), [])
+        self.assertEqual(create_cluster.maintenance_window(None), {
+            "days": ["SA"], "start_utc": "00:00", "hours": 8, "minor_upgrades": True,
+            "start_time": "2026-01-10T00:00:00Z", "end_time": "2026-01-10T08:00:00Z",
+            "recurrence": "FREQ=WEEKLY;BYDAY=SA"})
+
+    def test_the_default_window_opens_on_a_saturday(self):
+        import datetime
+        start = create_cluster.maintenance_window(None)["start_time"]
+        self.assertEqual(datetime.datetime.strptime(start, "%Y-%m-%dT%H:%M:%SZ").strftime("%a"), "Sat")
+
+    def test_one_key_changes_and_the_rest_stay_default(self):
+        w = create_cluster.maintenance_window({"minor_upgrades": False})
+        self.assertEqual((w["minor_upgrades"], w["days"], w["hours"]), (False, ["SA"], 8))
+
+    def test_days_in_week_order_and_a_window_over_midnight(self):
+        w = create_cluster.maintenance_window({"days": ["SU", "WE"], "start_utc": "22:30", "hours": 6})
+        self.assertEqual(w["days"], ["WE", "SU"])
+        self.assertEqual(w["recurrence"], "FREQ=WEEKLY;BYDAY=WE,SU")
+        # The first opening is on the first of its days: a Wednesday.
+        self.assertEqual((w["start_time"], w["end_time"]), ("2026-01-07T22:30:00Z", "2026-01-08T04:30:00Z"))
+
+    def test_the_same_file_gives_the_same_window(self):
+        m = {"days": ["MO", "FR"], "start_utc": "03:00", "hours": 4}
+        self.assertEqual(create_cluster.maintenance_window(m), create_cluster.maintenance_window(dict(m)))
+
+    def test_the_smallest_window_meets_gkes_floor(self):
+        # 48 hours of windows in any 92 days: 13 whole weeks of one 4-hour day.
+        self.assertGreaterEqual(13 * 4, 48)
+        self.assertEqual(create_cluster.validate_maintenance({"days": ["TU"], "hours": 4}), [])
+
+    def test_refused(self):
+        for m, word in (("SA", "must be an object"),
+                        ({"day": "SA"}, "unknown keys ['day']"),
+                        ({"days": []}, "maintenance.days"),
+                        ({"days": "SA"}, "maintenance.days"),
+                        ({"days": ["sa"]}, "maintenance.days"),
+                        ({"days": ["SA", "SA"]}, "maintenance.days"),
+                        ({"days": ["Saturday"]}, "maintenance.days"),
+                        ({"start_utc": "24:00"}, "maintenance.start_utc"),
+                        ({"start_utc": "2:00"}, "maintenance.start_utc"),
+                        ({"start_utc": 2}, "maintenance.start_utc"),
+                        ({"hours": 3}, "maintenance.hours"),
+                        ({"hours": 25}, "maintenance.hours"),
+                        ({"hours": 4.5}, "maintenance.hours"),
+                        ({"hours": True}, "maintenance.hours"),
+                        ({"minor_upgrades": "no"}, "maintenance.minor_upgrades")):
+            with self.subTest(m=m):
+                errors = create_cluster.validate_maintenance(m)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(word, errors[0])
+
+    def test_a_cluster_file_with_a_bad_one_is_refused(self):
+        cluster = shipped_cluster()
+        cluster["maintenance"] = {"hours": 2}
+        self.assertEqual(len(create_cluster.validate(cluster)), 1)
+
+
 class ClusterNetwork(Refusing):
     """The two shapes of a cluster file's network (scripts/create_cluster.py)."""
 

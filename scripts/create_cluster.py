@@ -8,7 +8,10 @@ Steps of bootstrap-create-cluster.yml (GKE) that are not Terraform.
                reads (build/create-cluster/create.auto.tfvars.json). The
                file's optional dns_project replaces the workflow's
                runtime.dns_project. Refused when the cluster's block
-               overlaps another cluster file's
+               overlaps another cluster file's. The file's optional
+               maintenance (when GKE may upgrade the cluster by itself) is
+               filled in with its defaults and worked out as the window
+               stage 1-cluster sets
 
 The file's network is one of two shapes. create true: the cluster's subnet and
 pods range are made by the create (stage 0-network) on a block of the
@@ -22,6 +25,7 @@ The GKE counterpart of eksmanager-bootstrap's scripts/create_cluster.py.
 Standard library only.
 """
 import argparse
+import datetime
 import ipaddress
 import json
 import os
@@ -40,17 +44,36 @@ RESOURCE_RE = re.compile(r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$")
 PREFIX_RE = re.compile(r"^[a-z0-9-]+$")
 
 SPEC_KEYS = {"name", "project", "location", "zone_prefix", "dns_zone", "dns_project", "kubernetes_version",
-             "network", "node_pools", "global_namespaces"}
-# Optional: global_namespaces (default none), and dns_project, the Cloud DNS
+             "network", "node_pools", "global_namespaces", "maintenance"}
+# Optional: global_namespaces (default none), dns_project, the Cloud DNS
 # zone's project (default the workflow's: the setting DNS_PROJECT,
-# else SECRETS_PROJECT).
-OPTIONAL_KEYS = {"global_namespaces", "dns_project"}
+# else SECRETS_PROJECT), and maintenance (default MAINTENANCE_DEFAULTS).
+OPTIONAL_KEYS = {"global_namespaces", "dns_project", "maintenance"}
 NETWORK_KEYS = {"create", "project", "network", "subnetwork", "pods_range", "services_range", "master_cidr",
                 "block", "nodes_cidr", "pods_cidr", "services_cidr"}
 # What a file with create true holds on top of the names: the cluster's block
 # and the two ranges cut from it.
 BLOCK_KEYS = ("block", "nodes_cidr", "pods_cidr")
 POOL_KEYS = {"machine_type", "count", "disk_size", "spot"}
+
+# When GKE may upgrade the cluster by itself (its release channel's patches,
+# and its minors). All in UTC, as GKE keeps a window: "SA" is Saturday in UTC.
+#   days            the days of the week a window opens on
+#   start_utc       when it opens, HH:MM
+#   hours           how long it stays open. GKE asks for 4 at least, and for
+#                   48 hours of windows in any 92 days: one day a week of 4
+#                   hours is 52
+#   minor_upgrades  true: GKE also moves the cluster to the next Kubernetes
+#                   minor when its channel does. false: patches only (a
+#                   "no minor upgrades" exclusion that lasts until the
+#                   minor's end of support, when GKE moves it regardless)
+DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+TIME_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+MAINTENANCE_KEYS = {"days", "start_utc", "hours", "minor_upgrades"}
+MAINTENANCE_DEFAULTS = {"days": ["SA"], "start_utc": "00:00", "hours": 8, "minor_upgrades": True}
+# A window's start carries a date, which only says where the repeats begin:
+# a fixed Monday long past, so the same file always gives the same window.
+WINDOW_ANCHOR = datetime.datetime(2026, 1, 5, tzinfo=datetime.timezone.utc)
 
 
 def fail(msg):
@@ -167,6 +190,49 @@ def validate_network(net):
     return errors
 
 
+def validate_maintenance(m):
+    """Problems in a cluster file's maintenance object."""
+    if not isinstance(m, dict):
+        return ["maintenance must be an object"]
+    errors = []
+    extra = set(m) - MAINTENANCE_KEYS
+    if extra:
+        errors.append(f"maintenance: unknown keys {sorted(extra)}")
+    if "days" in m:
+        days = m["days"]
+        if (not isinstance(days, list) or not days or any(d not in DAYS for d in days)
+                or len(set(days)) != len(days)):
+            errors.append(f"maintenance.days: one or more of {', '.join(DAYS)}, each once (days in UTC), "
+                          f'e.g. ["SA"]')
+    if "start_utc" in m and not (isinstance(m["start_utc"], str) and TIME_RE.match(m["start_utc"])):
+        errors.append("maintenance.start_utc: HH:MM in UTC, e.g. 00:00")
+    if "hours" in m:
+        hours = m["hours"]
+        if isinstance(hours, bool) or not isinstance(hours, int) or not 4 <= hours <= 24:
+            errors.append("maintenance.hours: a whole number from 4 to 24 (GKE takes no window shorter than 4 "
+                          "hours)")
+    if "minor_upgrades" in m and not isinstance(m["minor_upgrades"], bool):
+        errors.append("maintenance.minor_upgrades: true (GKE also moves the Kubernetes minor) or false "
+                      "(patches only)")
+    return errors
+
+
+def maintenance_window(m):
+    """A valid maintenance object (or none), with its defaults, and the window
+    as stage 1-cluster sets it: start_time and end_time (the first opening,
+    whose length is every opening's) and the weekly recurrence."""
+    out = {k: (list(v) if isinstance(v, list) else v) for k, v in MAINTENANCE_DEFAULTS.items()}
+    out.update(m or {})
+    out["days"] = [d for d in DAYS if d in out["days"]]
+    hh, mm = (int(x) for x in out["start_utc"].split(":"))
+    start = WINDOW_ANCHOR + datetime.timedelta(days=DAYS.index(out["days"][0]), hours=hh, minutes=mm)
+    end = start + datetime.timedelta(hours=out["hours"])
+    out["start_time"] = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+    out["end_time"] = end.strftime("%Y-%m-%dT%H:%M:%SZ")
+    out["recurrence"] = "FREQ=WEEKLY;BYDAY=" + ",".join(out["days"])
+    return out
+
+
 def block_clashes(cluster, others):
     """Other cluster files (name -> spec) holding a range that overlaps one of
     this cluster's."""
@@ -251,6 +317,8 @@ def validate(spec):
     for ns in spec.get("global_namespaces", []):
         if not NS_RE.match(str(ns)):
             errors.append(f"global_namespaces: {ns!r} is not a namespace name")
+    if "maintenance" in spec:
+        errors += validate_maintenance(spec["maintenance"])
     return errors
 
 
@@ -289,6 +357,8 @@ def cmd_prepare(a):
         net["services_range"] = f"{net['subnetwork']}-services"
     for pool in spec["node_pools"].values():
         pool.setdefault("spot", False)
+    # When GKE may upgrade by itself: the file's, else the defaults.
+    spec["maintenance"] = maintenance_window(spec.get("maintenance"))
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "create.auto.tfvars.json"), "w", encoding="utf-8") as f:
         json.dump({"cluster": spec, "runtime": runtime}, f, indent=2)
@@ -296,6 +366,9 @@ def cmd_prepare(a):
               network_project=net["project"])
     print(f"{a.cluster}: {spec['project']} {spec['location']}, Kubernetes {spec['kubernetes_version']}, "
           f"pools {', '.join(spec['node_pools'])}")
+    m = spec["maintenance"]
+    print(f"GKE's own upgrades: {', '.join(m['days'])} from {m['start_utc']} UTC for {m['hours']} hours, "
+          f"{'patches and minors' if m['minor_upgrades'] else 'patches only'}")
 
 
 def cmd_register(a):

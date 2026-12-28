@@ -18,8 +18,8 @@
 #   GKE_METADATA             Workload Identity on the nodes: pods get their
 #                            Kubernetes service account's Google identity,
 #                            never the node's
-#   auto-upgrade off         GitOps Manager upgrades nodes with the cluster;
-#                            auto-repair stays on
+#   auto-upgrade on          GKE keeps the nodes patched, in the cluster's
+#                            maintenance window (1-cluster); auto-repair on
 #   spot                     optional per pool (spot VMs, taken back by Google
 #                            at short notice)
 # -----------------------------------------------------------------------------
