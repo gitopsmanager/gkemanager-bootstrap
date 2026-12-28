@@ -202,13 +202,15 @@ if [ -n "${RUNNER_CAPTURE_IMAGE:-}" ]; then
 fi
 
 # Config Connector's identity on a cluster (terraform/cluster-identities/cnrm)
-# is granted two custom roles of the cluster's project: the node pool calls
-# and nothing else about a cluster, and service accounts (the grant narrows
-# it to gom-* ones). Made here, once per project, by the operator: the create
-# only grants them.
+# is granted two custom roles of the cluster's project: node pool create,
+# update and delete, and service accounts (the grant narrows it to gom-*
+# ones). Made here, once per project, by the operator: the create only
+# grants them.
 # GKE has no container.nodePools.* IAM permissions: node pool create, update
 # and delete are authorized by container.clusters.update, and get and list
-# by container.clusters.get (GKE "API permissions").
+# by container.clusters.get (GKE "API permissions"). container.clusters.update
+# also allows updating the cluster itself; it is the narrowest permission
+# GKE offers for node pool changes.
 say "Config Connector's custom roles"
 for p in $CLUSTER_PROJECTS; do
   ensure_role "$p" gomCnrmNodePools "GitOps Manager node pools" \
@@ -521,4 +523,4 @@ for r in roles/secretmanager.admin roles/resourcemanager.projectIamAdmin roles/p
   echo "  { project = \"$SHARED_PROJECT\", role = \"$r\" },"
 done
 echo "and roles/storage.objectAdmin on gs://$STATE_BUCKET:"
-echo "  gcloud storage buckets add-iam-policy-binding gs://$STATE_BUCKET --member serviceAccount:<runners SA> --role roles/storage.objectAdmin"
+echo "  gcloud storage buckets add-iam-policy-binding gs://$STATE_BUCKET --member serviceAccount:<runners SA> --role roles/storage.objectAdmin --condition=None"
