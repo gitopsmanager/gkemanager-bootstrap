@@ -62,7 +62,7 @@ resource "google_container_node_pool" "this" {
 
   management {
     auto_repair = true
-    # Release-channel clusters require node auto-upgrade to be enabled.
+    # GKE allows node auto-upgrade off on a release channel; we keep it on so GKE patches the nodes.
     auto_upgrade = true
   }
 
