@@ -452,7 +452,10 @@ or `destroy`), `dry_run` (plan only; changes nothing), and `confirm` and
    is created.
 8. **The core stack**, from your copy of core-stack: copy
    `stacks/example-gcp.json` to `stacks/<cluster>.json` and set the
-   projects, the zone and `cd_repo`. There is no App to name, no key to
+   projects, the zone and `cd_repo`. Headlamp signs people in through Entra
+   ID: without the sign-in the identity bootstrap writes
+   (`global-headlamp-oidc` in Secret Manager), set `install_headlamp` to
+   `false` in that file, or the install fails on Headlamp. There is no App to name, no key to
    copy and no runner to name: the install reads the CD App from Secret
    Manager on the runner, as the runner's own identity, and the runner's
    name is fixed. Leave the repository variable `BOOTSTRAP_REPO` unset: the
