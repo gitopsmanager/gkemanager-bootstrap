@@ -61,8 +61,9 @@ resource "google_container_node_pool" "this" {
   node_count = each.value.count
 
   management {
-    auto_repair  = true
-    auto_upgrade = false
+    auto_repair = true
+    # GKE allows node auto-upgrade off on a release channel; we keep it on so GKE patches the nodes.
+    auto_upgrade = true
   }
 
   node_config {

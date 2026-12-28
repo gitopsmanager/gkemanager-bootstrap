@@ -231,7 +231,10 @@ jobs:
 
       - name: Argo CD chart dependencies
         if: ${{ !inputs.file_only }}
-        run: helm dependency build core-stack/components/argo-cd
+        run: |
+          set -euo pipefail
+          helm repo add argo https://argoproj.github.io/argo-helm --force-update
+          helm dependency build core-stack/components/argo-cd
 
       # The cluster's own subnet, in the network's project. Makes nothing when
       # the file names a subnet that exists (network.create false or absent).
