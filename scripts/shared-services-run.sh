@@ -23,6 +23,20 @@ export RUNNER_TEMP=/tmp
 export TF_IN_AUTOMATION=1
 TF_PIN=1.17.1   # must match the workflows' pin
 
+# google-cloud-cli:slim omits python3 on PATH; locate bundled Python (e.g. bundledpythonunix/bin/python3.14).
+if ! command -v python3 >/dev/null 2>&1; then
+  for py in "${CLOUDSDK_PYTHON:-}" /usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3 /usr/lib/google-cloud-sdk/platform/bundledpython*/bin/python3.[0-9]* /usr/lib/google-cloud-sdk/platform/bundledpython/bin/python3; do
+    case "$py" in *-config) continue ;; esac
+    if [ -n "$py" ] && [ -x "$py" ]; then
+      mkdir -p /tmp/py-bin
+      ln -sf "$py" /tmp/py-bin/python3
+      export PATH="/tmp/py-bin:$PATH"
+      break
+    fi
+  done
+fi
+echo "python3: $(command -v python3 || echo MISSING) ($(python3 --version 2>&1 || true))"
+
 field() { python3 -c 'import json, sys
 v = json.load(open("run.json"))[sys.argv[1]]
 print(str(v).lower() if isinstance(v, bool) else v)' "$1"; }
