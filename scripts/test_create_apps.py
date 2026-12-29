@@ -58,8 +58,10 @@ class FakeRun:
     """
 
     def __init__(self, existing=(), account="someone", project_ok=True,
-                 describe_error=None):
-        self.existing = set(existing)
+                 describe_error=None, values=None, access_error=None):
+        self.values = dict(values or {})  # name -> what "access" prints
+        self.access_error = access_error
+        self.existing = set(existing) | set(self.values)
         self.account = account
         self.project_ok = project_ok
         self.describe_error = describe_error
@@ -83,6 +85,10 @@ class FakeRun:
             return 0, "", ""
         if words[:3] == ["secrets", "versions", "add"]:
             return 0, "", ""
+        if words[:4] == ["secrets", "versions", "access", "latest"]:
+            if self.access_error:
+                return 1, "", self.access_error
+            return 0, self.values[words[words.index("--secret") + 1]], ""
         raise AssertionError(f"unexpected command: {cmd}")
 
     def commands(self):
@@ -385,6 +391,9 @@ class GcloudCommands(unittest.TestCase):
         self.assertEqual(ca.cmd_secret_add_version(GCLOUD, "acme-shared", "s"), [
             GCLOUD, "secrets", "versions", "add", "s", "--project",
             "acme-shared", "--data-file=-"])
+        self.assertEqual(ca.cmd_secret_access(GCLOUD, "acme-shared", "s"), [
+            GCLOUD, "secrets", "versions", "access", "latest", "--secret", "s",
+            "--project", "acme-shared"])
 
     def test_preflight_runs_the_two_checks(self):
         fake = FakeRun()
@@ -550,16 +559,20 @@ class WholeRun(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         added = [(cmd, stdin) for cmd, stdin in fake.calls
                  if cmd[1:4] == ["secrets", "versions", "add"]]
-        self.assertEqual(len(added), 1)
-        cmd, stdin = added[0]
-        self.assertEqual(cmd, ca.cmd_secret_add_version(
-            GCLOUD, "acme-shared", "gom-runner-github-app"))
-        self.assertEqual(decoded(json.loads(stdin.decode("utf-8"))), {
-            "github_app_id": str(100 + len("gom-runner-acme")),
-            "github_app_installation_id": "444",
-            "github_app_private_key": FAKE_PEM,
-            "github_org_url": "https://github.com/acme",
-        })
+        # The runner App, then the same App again where core-stack's runner
+        # sets read it.
+        self.assertEqual([cmd for cmd, _ in added], [
+            ca.cmd_secret_add_version(GCLOUD, "acme-shared", "gom-runner-github-app"),
+            ca.cmd_secret_add_version(GCLOUD, "acme-shared",
+                                      "global-arc-global-arc-runner-acme")])
+        for _, stdin in added:
+            self.assertEqual(decoded(json.loads(stdin.decode("utf-8"))), {
+                "github_app_id": str(100 + len("gom-runner-acme")),
+                "github_app_installation_id": "444",
+                "github_app_private_key": FAKE_PEM,
+                "github_org_url": "https://github.com/acme",
+            })
+        self.assertIn("global-arc-global-arc-runner-acme", out)
         self.assertIn("gom-runner-github-app", out)
         self.assertNotIn("global-cd-repo-secret", out)
         # What comes next: the two files, then shared services. Not setup.sh again.
@@ -577,7 +590,8 @@ class WholeRun(unittest.TestCase):
                  for cmd, stdin in fake.calls
                  if cmd[1:4] == ["secrets", "versions", "add"]}
         self.assertEqual(sorted(added),
-                         ["global-cd-repo-secret", "gom-runner-github-app"])
+                         ["global-arc-global-arc-runner-acme",
+                          "global-cd-repo-secret", "gom-runner-github-app"])
         self.assertEqual(decoded(added["global-cd-repo-secret"]), {
             "githubAppID": str(100 + len("gom-cd-acme")),
             "githubAppInstallationID": "555",
@@ -606,7 +620,8 @@ class WholeRun(unittest.TestCase):
         added = {cmd[4]: json.loads(stdin.decode("utf-8"))
                  for cmd, stdin in fake.calls
                  if cmd[1:4] == ["secrets", "versions", "add"]}
-        self.assertEqual(sorted(added), ["global-cd-repo-secret",
+        self.assertEqual(sorted(added), ["global-arc-global-arc-runner-acme",
+                                         "global-cd-repo-secret",
                                          "gom-record-github-app",
                                          "gom-runner-github-app"])
         self.assertEqual(decoded(added["gom-record-github-app"]), {
@@ -630,7 +645,7 @@ class WholeRun(unittest.TestCase):
         self.assertNotIn(ca.b64text(FAKE_PEM), out + err)
 
     def test_replace_adds_a_version_and_does_not_create(self):
-        fake = FakeRun(existing=[ca.RUNNER_SECRET])
+        fake = FakeRun(existing=[ca.RUNNER_SECRET, ca.arc_secret_name("acme")])
         code, out, _ = self.run_main(BASE + ["--no-prompt", "--replace"], fake,
                                      self.fake_create_app, self.fake_wait)
         self.assertEqual(code, 0)
@@ -638,6 +653,15 @@ class WholeRun(unittest.TestCase):
                           if cmd[1:3] == ["secrets", "create"]])
         self.assertTrue([cmd for cmd in fake.commands()
                          if cmd[1:4] == ["secrets", "versions", "add"]])
+
+    def test_existing_copy_refused_before_any_app_is_created(self):
+        fake = FakeRun(existing=[ca.arc_secret_name("acme")])
+        code, out, err = self.run_main(BASE + ["--no-prompt"], fake)
+        self.assertEqual(code, 1)
+        self.assertIn("global-arc-global-arc-runner-acme", err)
+        self.assertIn("no App was created", err)
+        for cmd in fake.commands():
+            self.assertNotIn("versions", cmd)
 
     def test_stopping_half_way_says_what_is_left_over(self):
         def wait_fails(*args, **kwargs):
@@ -666,6 +690,88 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("runner App gom-runner-acme was created and is stored", err)
         self.assertIn("--replace", err)
+
+
+class ArcSecretOnly(WholeRun):
+    """--arc-secret-only: the stored runner App, stored a second time."""
+
+    STORED = json.dumps(ca.build_runner_secret(7, 444, FAKE_PEM, "Acme"))
+    ONLY = BASE + ["--arc-secret-only"]
+
+    def test_name_is_lower_case(self):
+        self.assertEqual(ca.arc_secret_name("Acme-Corp"),
+                         "global-arc-global-arc-runner-acme-corp")
+
+    def test_copies_the_stored_app_and_makes_none(self):
+        fake = FakeRun(values={ca.RUNNER_SECRET: self.STORED})
+        code, out, err = self.run_main(self.ONLY, fake)  # no_app: none made
+        self.assertEqual((code, err), (0, ""))
+        added = [(cmd, stdin) for cmd, stdin in fake.calls
+                 if cmd[1:4] == ["secrets", "versions", "add"]]
+        self.assertEqual([cmd for cmd, _ in added], [ca.cmd_secret_add_version(
+            GCLOUD, "acme-shared", "global-arc-global-arc-runner-acme")])
+        self.assertEqual(json.loads(added[0][1].decode("utf-8")),
+                         json.loads(self.STORED))
+        self.assertIn("global-arc-global-arc-runner-acme", out)
+
+    def test_the_key_is_never_printed_or_on_a_command_line(self):
+        fake = FakeRun(values={ca.RUNNER_SECRET: self.STORED})
+        code, out, err = self.run_main(self.ONLY, fake)
+        self.assertEqual(code, 0)
+        self.assertNotIn("FAKE", out + err)
+        self.assertNotIn(ca.b64text(FAKE_PEM), out + err)
+        for cmd in fake.commands():
+            self.assertNotIn(ca.b64text(FAKE_PEM), " ".join(cmd))
+
+    def test_no_runner_app_stored(self):
+        fake = FakeRun()
+        code, out, err = self.run_main(self.ONLY, fake)
+        self.assertEqual(code, 1)
+        self.assertIn("there is no runner App to copy", err)
+
+    def test_existing_copy_needs_replace(self):
+        values = {ca.RUNNER_SECRET: self.STORED}
+        fake = FakeRun(values=values, existing=[ca.arc_secret_name("acme")])
+        code, out, err = self.run_main(self.ONLY, fake)
+        self.assertEqual(code, 1)
+        self.assertIn("already exists", err)
+        self.assertFalse([c for c in fake.commands() if "versions" in c])
+        fake = FakeRun(values=values, existing=[ca.arc_secret_name("acme")])
+        code, out, err = self.run_main(self.ONLY + ["--replace"], fake)
+        self.assertEqual((code, err), (0, ""))
+        self.assertFalse([c for c in fake.commands()
+                          if c[1:3] == ["secrets", "create"]])
+
+    def test_another_organization_is_refused(self):
+        fake = FakeRun(values={ca.RUNNER_SECRET: self.STORED})
+        code, out, err = self.run_main(
+            ["--org", "other", "--project", "acme-shared", "--arc-secret-only"], fake)
+        self.assertEqual(code, 1)
+        self.assertIn("https://github.com/Acme", err)
+        self.assertFalse([c for c in fake.commands() if "add" in c])
+
+    def test_a_value_in_another_form_is_not_copied(self):
+        for stored in ("not json", json.dumps({"data": {"github_app_id": "x"}})):
+            fake = FakeRun(values={ca.RUNNER_SECRET: stored})
+            code, out, err = self.run_main(self.ONLY, fake)
+            self.assertEqual(code, 1, stored)
+            self.assertIn("not in the form", err)
+            self.assertNotIn(stored, out + err)
+
+    def test_a_failed_read_shows_only_the_error(self):
+        fake = FakeRun(values={ca.RUNNER_SECRET: self.STORED},
+                       access_error="PERMISSION_DENIED")
+        code, out, err = self.run_main(self.ONLY, fake)
+        self.assertEqual(code, 1)
+        self.assertIn("PERMISSION_DENIED", err)
+
+    def test_not_with_the_app_flags(self):
+        for extra in (["--cd-repo", "acme/cd"], ["--record-repo", "acme/boot"],
+                      ["--app-name", "x"]):
+            with clean_env():
+                code, _, err = parse(self.ONLY + extra)
+            self.assertEqual(code, 2, extra)
+            self.assertIn("--arc-secret-only makes no App", err)
 
 
 class Installations(unittest.TestCase):

@@ -13,6 +13,12 @@ stores each one in Google Secret Manager, in your shared services project.
     Lets the bootstrap's runner register itself on your organization.
     Permissions: organization self-hosted runners: write, metadata: read.
     No webhook. Stored as the secret "gom-runner-github-app".
+    It is stored a second time as "global-arc-global-arc-runner-<org>" (the
+    organization's name in lower case): the name core-stack's runner sets
+    read. With install_arc on, the core stack installs the GitHub Actions
+    runner controller and one deploy runner set on the cluster, and that
+    runner set registers on your organization as this same App, which
+    already has the one permission it needs.
 
   The CD App (only with --cd-repo)
     Lets Argo CD read your CD repo, and the workflows write to it.
@@ -70,6 +76,12 @@ Limits
   - Corporate networks that inspect HTTPS traffic are not supported.
   - It never replaces a stored secret unless you pass --replace, and it
     checks that before any App is created.
+
+Apps made before the second copy existed
+  --arc-secret-only makes no App and opens no browser. It reads the runner
+  App you already stored and stores the second copy from it:
+
+    bash scripts/create-apps.sh --org acme --project acme-shared --arc-secret-only
 """
 
 from __future__ import annotations
@@ -99,6 +111,12 @@ USER_AGENT = "gkemanager-bootstrap-create-apps"
 RUNNER_SECRET = "gom-runner-github-app"
 CD_SECRET = "global-cd-repo-secret"
 RECORD_SECRET = "gom-record-github-app"
+# The runner App a second time, under the name core-stack's runner sets read
+# (components/arc-runner-sets: global-arc-<the Secret's name on the cluster>,
+# and that Secret is global-arc-runner-<org>).
+ARC_SECRET_PREFIX = "global-arc-global-arc-runner-"
+RUNNER_KEYS = ("github_app_id", "github_app_installation_id",
+               "github_app_private_key", "github_org_url")
 SECRET_LABELS = "managed-by=gkemanager-bootstrap"
 HOMEPAGE = "https://github.com/gitopsmanager/gkemanager-bootstrap"
 APP_NAME_MAX = 34  # GitHub's limit for an App name
@@ -126,6 +144,7 @@ EXAMPLES = """examples:
   bash scripts/create-apps.sh --org acme --project acme-shared --cd-repo acme/continuous-deployment \\
        --record-repo acme/gkemanager-bootstrap --record-repo acme/core-stack
   bash scripts/create-apps.sh --org acme --project acme-shared --replace
+  bash scripts/create-apps.sh --org acme --project acme-shared --arc-secret-only
 
 Needs gcloud (signed in) and openssl. A GitHub organization is required.
 Corporate networks that inspect HTTPS traffic are not supported.
@@ -191,6 +210,15 @@ def default_cd_app_name(org: str) -> str:
 def default_record_app_name(org: str) -> str:
     """gom-record-<org>, cut to the length GitHub allows."""
     return f"gom-record-{org}"[:APP_NAME_MAX].rstrip("-")
+
+
+def arc_secret_name(org: str) -> str:
+    """Where core-stack's runner sets look for the organization's App.
+
+    Lower case: the stack file's github_org also names a namespace and a
+    Secret on the cluster, which Kubernetes only takes in lower case.
+    """
+    return ARC_SECRET_PREFIX + org.lower()
 
 
 def new_app_url(org: str, state: str) -> str:
@@ -419,6 +447,11 @@ def cmd_secret_add_version(gcloud: str, project: str, name: str) -> list:
             "--data-file=-"]
 
 
+def cmd_secret_access(gcloud: str, project: str, name: str) -> list:
+    return [gcloud, "secrets", "versions", "access", "latest",
+            "--secret", name, "--project", project]
+
+
 def preflight(gcloud: str, project: str) -> None:
     """Check gcloud is signed in and can read the project."""
     code, out, err = run(cmd_auth_list(gcloud), timeout=GCLOUD_TIMEOUT)
@@ -476,6 +509,44 @@ def store_secret(gcloud: str, project: str, name: str, value: dict) -> None:
     must(cmd_secret_add_version(gcloud, project, name),
          f"storing the secret {name}",
          stdin=json.dumps(value).encode("utf-8"), timeout=GCLOUD_TIMEOUT)
+
+
+def copy_runner_secret(gcloud: str, project: str, org: str,
+                       replace: bool) -> str:
+    """Store the runner App that is already in Secret Manager a second time,
+    under the name core-stack's runner sets read. Returns that name.
+
+    For Apps made before create-apps stored the second copy itself. Nothing
+    of the value is printed, and it never sits on a command line.
+    """
+    name = arc_secret_name(org)
+    if not secret_exists(gcloud, project, RUNNER_SECRET):
+        raise Fail(f"the secret {RUNNER_SECRET} is not in the project "
+                   f"{project}: there is no runner App to copy. Run this "
+                   "without --arc-secret-only to make the Apps.")
+    if secret_exists(gcloud, project, name) and not replace:
+        raise Fail(f"the secret {name} already exists in the project "
+                   f"{project}. Nothing was changed. Run again with "
+                   "--replace to give it a new version.")
+    code, out, err = run(cmd_secret_access(gcloud, project, RUNNER_SECRET),
+                         timeout=GCLOUD_TIMEOUT)
+    if code != 0:  # `out` could hold the value: only the error is shown
+        raise Fail(f"reading the secret {RUNNER_SECRET} failed:\n  "
+                   + (err or f"exit code {code}"))
+    try:
+        data = json.loads(out)["data"]
+        value = {"data": {key: data[key] for key in RUNNER_KEYS}}
+        stored_org = base64.b64decode(data["github_org_url"]).decode("utf-8")
+    except (ValueError, KeyError, TypeError):
+        raise Fail(f"the secret {RUNNER_SECRET} is not in the form this "
+                   "script stores it in, so it was not copied.") from None
+    wanted = f"https://github.com/{org}"
+    if stored_org.rstrip("/").lower() != wanted.lower():
+        raise Fail(f"the runner App in {RUNNER_SECRET} registers on "
+                   f"{stored_org}, not on {wanted}. Give that organization "
+                   "with --org. Nothing was changed.")
+    store_secret(gcloud, project, name, value)
+    return name
 
 
 # --------------------------------------------------------------------------
@@ -858,7 +929,9 @@ def plan_apps(args: argparse.Namespace, org: str) -> list:
         "name": args.app_name or default_runner_app_name(org),
         "template": runner_manifest_template(),
         "secret": RUNNER_SECRET,
-        "purpose": "It lets the bootstrap's runner register itself on the "
+        "copies": [arc_secret_name(org)],
+        "purpose": "It lets the bootstrap's runner, and the deploy runner "
+                   "set core-stack installs on a cluster, register on the "
                    f"organization {org}.",
         "cd_repo": None,
         "repos": None,
@@ -869,6 +942,7 @@ def plan_apps(args: argparse.Namespace, org: str) -> list:
             "name": args.cd_app_name or default_cd_app_name(org),
             "template": cd_manifest_template(),
             "secret": CD_SECRET,
+            "copies": [],
             "purpose": "It lets Argo CD read your CD repo, and the workflows "
                        "write to it.",
             "cd_repo": args.cd_repo,
@@ -880,6 +954,7 @@ def plan_apps(args: argparse.Namespace, org: str) -> list:
             "name": args.record_app_name or default_record_app_name(org),
             "template": record_manifest_template(),
             "secret": RECORD_SECRET,
+            "copies": [],
             "purpose": "It lets this repo's workflows commit the cluster "
                        "files and records, and read your copy of core-stack.",
             "cd_repo": None,
@@ -984,9 +1059,17 @@ def make_app(plan: dict, org: str, tools: dict, project: str,
     store_secret(tools["gcloud"], project, plan["secret"], value)
     record["stored"] = True
     say(f"Stored the {plan['what']} as the secret {plan['secret']}.")
+    # The same App again, where core-stack's runner sets read it. After the
+    # first copy: if this fails the App is still complete for the bootstrap,
+    # and --arc-secret-only stores this copy later.
+    for copy in plan["copies"]:
+        store_secret(tools["gcloud"], project, copy, value)
+        say(f"Stored it a second time as the secret {copy}, for the deploy "
+            "runner set on a cluster.")
     return {"what": plan["what"], "name": app.get("name") or plan["name"],
             "html_url": app["html_url"], "client_id": app["client_id"],
             "installation_id": installation_id, "secret": plan["secret"],
+            "copies": list(plan["copies"]),
             "repos": plan["repos"],
             "settings_url": app_settings_url(org, app["slug"])}
 
@@ -1038,12 +1121,22 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "browser")
     parser.add_argument("--replace", action="store_true",
                         help="allow replacing a secret that is already stored")
+    parser.add_argument("--arc-secret-only", action="store_true",
+                        help="make no App: store the runner App that is "
+                             "already in Secret Manager a second time, as "
+                             "global-arc-global-arc-runner-<org>, where "
+                             "core-stack's runner sets read it. For Apps "
+                             "made before this script stored that copy")
     args = parser.parse_args(argv)
     if not args.project:
         parser.error("give the shared services project id with --project, or "
                      "set the SHARED_PROJECT environment variable")
     if args.timeout_minutes <= 0:
         parser.error("--timeout-minutes must be more than 0")
+    if args.arc_secret_only and (args.cd_repo or args.record_repo
+                                 or args.app_name):
+        parser.error("--arc-secret-only makes no App: leave out --cd-repo, "
+                     "--record-repo and --app-name")
     for flag, name in (("--app-name", args.app_name),
                        ("--cd-app-name", args.cd_app_name),
                        ("--record-app-name", args.record_app_name)):
@@ -1080,12 +1173,22 @@ def main(argv=None) -> int:
         tools = find_tools()
         project = args.project
         preflight(tools["gcloud"], project)
+        if args.arc_secret_only:
+            name = copy_runner_secret(tools["gcloud"], project, args.org,
+                                      args.replace)
+            say(f"Stored the runner App a second time as the secret {name}, "
+                f"in the project {project}.")
+            say("core-stack's deploy runner set reads it there (install_arc "
+                "in the stack file).")
+            return 0
         org = check_org(args.org)
         plans = plan_apps(args, org)
 
         # 2. Never overwrite silently. This comes before any App is created.
-        check_nothing_exists(tools["gcloud"], project,
-                             [plan["secret"] for plan in plans], args.replace)
+        check_nothing_exists(
+            tools["gcloud"], project,
+            [name for plan in plans
+             for name in [plan["secret"], *plan["copies"]]], args.replace)
 
         # 3. One App at a time: explain, pause, create, install, store.
         for number, plan in enumerate(plans, start=1):
@@ -1117,6 +1220,9 @@ def main(argv=None) -> int:
     say(f"Stored in Secret Manager, in the project {project}:")
     for app in done:
         say(f"  - {app['secret']}")
+        for copy in app["copies"]:
+            say(f"  - {copy} (the {app['what']} again, for the deploy "
+                "runner set on a cluster)")
     say("Nothing is stored on GitHub.")
     for app in done:
         if app["secret"] != RECORD_SECRET:

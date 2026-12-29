@@ -410,6 +410,13 @@ this repo:
    the cluster files and records to your copy of this repo and reads your
    copy of core-stack: name both with `--record-repo`. All three are read
    from Secret Manager on the runner; no key is put on GitHub.
+
+   The runner App is stored a second time, as
+   `global-arc-global-arc-runner-<org>`: the core stack's deploy runner set
+   on a cluster registers on your organization as that same App (step 8).
+   Apps made before this copy existed get it, with no new App and no
+   browser, from
+   `bash scripts/create-apps.sh --org acme --project acme-shared --arc-secret-only`.
 3. **The two files**: copy `shared-services/examples/example.json` to
    `shared-services/shared-services.json` and
    `environments/examples/example-dev.json` to `environments/dev.json`, set
@@ -459,7 +466,14 @@ or `destroy`), `dry_run` (plan only; changes nothing), and `confirm` and
    projects, the zone and `cd_repo`. Headlamp signs people in through Entra
    ID: without the sign-in the identity bootstrap writes
    (`global-headlamp-oidc` in Secret Manager), set `install_headlamp` to
-   `false` in that file, or the install fails on Headlamp. There is no App to name, no key to
+   `false` in that file, or the install stops before it installs anything.
+   `install_arc` (on) installs the GitHub Actions runner controller and one
+   deploy runner set, `gcp-linux-self-hosted-deploy-runner`, which registers
+   on the stack file's `github_org` as the runner App that step 2 stored a
+   second time; a workflow in that organization then runs on the cluster
+   with `runs-on: gcp-linux-self-hosted-deploy-runner`. The build runner
+   set, which builds container images on the cluster, is a paid feature of
+   GitOps Manager and is not installed. There is no App to name, no key to
    copy and no runner to name: the install reads the CD App from Secret
    Manager on the runner, as the runner's own identity, and the runner's
    name is fixed. Leave the repository variable `BOOTSTRAP_REPO` unset: the
