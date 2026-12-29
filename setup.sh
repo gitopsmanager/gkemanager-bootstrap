@@ -112,11 +112,28 @@ say() { printf '\n== %s\n' "$*"; }
 
 # ensure_role <project> <role id> <title> <description> <permissions,comma-separated>
 # A custom role of the project: made when missing, left as it is when there.
+#
+# A deleted custom role is still there for a while: Google Cloud keeps it for
+# 7 days, describe still answers for it (with deleted: true), and a grant of
+# it is refused ("Cannot add new grants to deleted role"). So a project that
+# was used before, and cleaned up, has the role but cannot use it. Such a role
+# is restored, and given this release's permissions, since nothing says what
+# it held when it was deleted.
 ensure_role() {
-  if gcloud iam roles describe "$2" --project "$1" >/dev/null 2>&1; then
-    echo "role $2 exists in $1"
+  local deleted
+  if deleted=$(gcloud iam roles describe "$2" --project "$1" --format='value(deleted)' 2>/dev/null); then
+    if [[ "$deleted" == [Tt]rue ]]; then
+      gcloud iam roles undelete "$2" --project "$1" >/dev/null
+      gcloud iam roles update "$2" --project "$1" --title "$3" --description "$4" --stage GA --permissions "$5" --quiet >/dev/null
+      echo "role $2 was deleted in $1: restored, with this release's permissions"
+    else
+      echo "role $2 exists in $1"
+    fi
   else
-    gcloud iam roles create "$2" --project "$1" --title "$3" --description "$4" --stage GA --permissions "$5" >/dev/null
+    # After those 7 days the role is gone for good, but Google Cloud keeps its
+    # id back for 30 more: making it again is then refused.
+    gcloud iam roles create "$2" --project "$1" --title "$3" --description "$4" --stage GA --permissions "$5" >/dev/null \
+      || { echo "ERROR: the role $2 could not be made in $1. If it was deleted there more than a week ago, Google Cloud keeps its id back for 30 more days: use another project until then." >&2; return 1; }
     echo "role $2 made in $1"
   fi
 }

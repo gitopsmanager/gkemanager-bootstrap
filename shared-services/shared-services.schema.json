@@ -165,7 +165,7 @@
       }
     },
     "lets_encrypt": {
-      "description": "Optional. create true: a Cloud Run job that issues and renews every environment's Let's Encrypt wildcard certificate, and a schedule that runs it weekly; lets-encrypt.yml only starts it. Left out or create false: no job, and no certificates from here.",
+      "description": "Optional. create true: a Cloud Run job that issues and renews every environment's Let's Encrypt wildcard certificate, and a schedule that runs it weekly; lets-encrypt.yml only starts it. Left out or create false: no job, and no certificates from here. Each environment's wildcard certificate is then yours to store, as <environment's zone prefix>-dns-zone-certs in this project's Secret Manager, before the core stack is installed (README, Let's Encrypt): the core stack reads it there and its install stops without it.",
       "type": "object",
       "additionalProperties": false,
       "required": [

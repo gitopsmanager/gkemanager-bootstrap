@@ -92,8 +92,57 @@ elif [ "$force" != true ]; then
   # (scripts/plan_guard.py). Run again with --force if it is meant.
   export NO_DESTROY=1
 fi
-bash scripts/run_terraform_stage.sh shared-services "$project" shared-services "$bucket" "$mode" \
-  build/environment/shared-services.auto.tfvars.json
+stage_run() {
+  bash scripts/run_terraform_stage.sh shared-services "$project" shared-services "$bucket" "$mode" \
+    build/environment/shared-services.auto.tfvars.json
+}
+
+# How many addresses Cloud Run still holds in the shared services subnet.
+# The runner and the certificate job reach the network through it, and Cloud
+# Run keeps their addresses for one to two hours after they are gone. They
+# cannot be released by hand, and the subnet (and so the network) cannot be
+# deleted while one is there.
+held_by_cloud_run() {
+  gcloud compute addresses list --project "$network_project" \
+    --filter 'purpose = "SERVERLESS"' --format json 2>/dev/null |
+    python3 -c 'import json, sys
+try:
+    found = json.load(sys.stdin)
+except ValueError:
+    found = []
+print(len([a for a in found if str(a.get("subnetwork", "")).endswith("/subnetworks/" + sys.argv[1])]))' "$subnetwork"
+}
+
+if [ "$action" = destroy ] && [ "$mode" = apply ]; then
+  if ! stage_run; then
+    held=$(held_by_cloud_run) || held=0
+    if [ "${held:-0}" = 0 ]; then
+      echo "ERROR: the destroy failed. What Terraform said is above."
+      exit 1
+    fi
+    echo
+    echo "Cloud Run still holds $held address(es) in the subnet $subnetwork, so the subnet could not be deleted yet."
+    echo "Going on with everything else."
+    # Terraform starts nothing new after a failure: a second pass removes
+    # whatever the first did not get to.
+    stage_run || true
+    held=$(held_by_cloud_run) || held=0
+    if [ "${held:-0}" != 0 ]; then
+      echo
+      echo "NOT FINISHED: everything was removed but the subnet $subnetwork and what needs it (the network)."
+      echo "Cloud Run keeps the addresses of the runner and the certificate job in that subnet for one to two"
+      echo "hours after they are gone, and they cannot be released by hand. Nothing that is left is charged for."
+      echo "Run the same destroy again in a few hours: it removes the rest. To see whether they are gone:"
+      echo "  gcloud compute addresses list --project $network_project --filter purpose=SERVERLESS"
+      exit 0
+    fi
+    # Released in the meantime: one more pass finishes it, or fails for a
+    # reason of its own.
+    stage_run
+  fi
+else
+  stage_run
+fi
 
 [ "$mode" = apply ] || { echo "Planned only: nothing changed."; exit 0; }
 

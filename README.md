@@ -709,6 +709,19 @@ state (`.../environments/<environment>/lets-encrypt/`, which holds the
 private key). The setting `LETS_ENCRYPT_EMAIL` must be a real, monitored
 address.
 
+**Without the certificate job** (`lets_encrypt` left out, or
+`"create": false`), or before its first run for an environment, nothing
+makes that certificate, and the core stack cannot install without one:
+Traefik and every web UI read it. Store one of your own, from any authority
+or self-signed for a try-out, before you run **install-core-stack**. It is
+one secret in the shared services project, named
+`<zone_prefix>-dns-zone-certs` after the stack file's `zone_prefix`, holding
+one JSON object with three PEM texts: `{"tls.crt": "...", "tls.key": "...",
+"ca.crt": "..."}` (`tls.crt` with the full chain; `ca.crt` the authority
+that signed it, or the certificate itself when self-signed). The install
+looks for it first and stops, before installing anything, when it is not
+there.
+
 Run the workflow with `staging` on first (the default): Let's Encrypt's
 staging certificates chain to an untrusted root, but its rate limits forgive
 a mistake, and production allows only 5 certificates a week for the same
@@ -745,8 +758,11 @@ In reverse, and each step refuses when something still depends on it:
 3. **shared-services** with `action: destroy`: the runner, the resolver, the
    NAT and the network. Refused while a `clusters/*.json` is still on the
    network, or an environment's record still holds a private zone. After the
-   runner is gone Google keeps its addresses in the subnet for an hour or
-   two; if the destroy stops at the subnet, run it again later. It removes
+   runner is gone Cloud Run keeps its addresses in the subnet for an hour or
+   two, and they cannot be released by hand. The destroy removes everything
+   else, says `NOT FINISHED` and what is left (the subnet and the network,
+   which cost nothing), and ends without an error: run it again a few hours
+   later and it removes the rest. It removes
    the runner its own job is on, so the job is lost while the build carries
    on; or run it from your own machine:
    `bash scripts/shared-services.sh destroy --confirm shared-services`.
