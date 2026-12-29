@@ -333,7 +333,7 @@ resource "google_cloud_run_v2_worker_pool" "runner" {
 
 # ------------------------------------------------------- the certificate job
 # Runs as its own narrow service account (setup.sh: the challenge records in
-# the environments' public zones, the <prefix>-dns-zone-certs secrets, and its
+# the environments' public zones, the gkemanagerzones-<prefix>-dns-zone-certs secrets, and its
 # own folders of the state bucket). Started for one environment by
 # lets-encrypt.yml (ENVIRONMENT), or for every environment that has asked for
 # a certificate by the schedule (no ENVIRONMENT). No network: it reaches Let's

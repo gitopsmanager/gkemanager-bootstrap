@@ -335,7 +335,7 @@ runner_sa="gom-runner@$SHARED_PROJECT.iam.gserviceaccount.com"
 #   gom-lets-encrypt      the certificate job: record sets in the environment
 #                         projects' zones (the DNS-01 challenge, a custom
 #                         role: it can make or delete no zone); the
-#                         <prefix>-dns-zone-certs secrets in the shared
+#                         gkemanagerzones-<prefix>-dns-zone-certs secrets in the shared
 #                         services project and no other secret; in the state
 #                         bucket its own source (lets-encrypt/source/, read
 #                         only) and each environment's lets-encrypt/ folder
@@ -388,11 +388,11 @@ if [ "${ENVIRONMENTS:-}" = 1 ]; then
       dns.managedZones.get,dns.managedZones.list,dns.resourceRecordSets.list,dns.resourceRecordSets.get,dns.resourceRecordSets.create,dns.resourceRecordSets.update,dns.resourceRecordSets.delete,dns.changes.create,dns.changes.get,dns.changes.list
     grant "$p" "serviceAccount:$lets_encrypt_sa" "projects/$p/roles/$env_certs_role"
   done
-  # The zone certificates: the secrets named <prefix>-dns-zone-certs in the
+  # The zone certificates: the secrets named gkemanagerzones-<prefix>-dns-zone-certs in the
   # shared services project, and no other secret.
   {
     echo 'title: zone-certificates'
-    echo 'description: Only the zone certificates (<prefix>-dns-zone-certs)'
+    echo 'description: Only the zone certificates (gkemanagerzones-<prefix>-dns-zone-certs)'
     echo "expression: 'resource.name.endsWith(\"-dns-zone-certs\") || resource.name.extract(\"/secrets/{secret}/versions/\").endsWith(\"-dns-zone-certs\")'"
   } > "$bucket_condition"
   retry_iam gcloud projects add-iam-policy-binding "$SHARED_PROJECT" --member "serviceAccount:$lets_encrypt_sa" \

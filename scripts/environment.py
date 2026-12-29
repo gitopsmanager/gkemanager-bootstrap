@@ -66,7 +66,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import create_cluster  # noqa: E402  (the create's validation, for cluster-file)
 
 # The name is also the zone prefix, which names the certificate secret
-# (<name>-dns-zone-certs) and prefixes every resource made here: short.
+# (gkemanagerzones-<name>-dns-zone-certs) and prefixes every resource made here: short.
 NAME_RE = re.compile(r"^[a-z]([a-z0-9-]{0,18}[a-z0-9])?$")
 # The file's stem: the workflows' `environment` input, the state key and the
 # record's name.
@@ -816,8 +816,9 @@ def lets_encrypt_tfvars(spec, outputs, email, staging, secrets_project, renew_no
 
 
 def cert_secret_name(spec):
-    """<prefix>-dns-zone-certs: what core-stack reads on Google Cloud."""
-    return f"{spec['name']}-dns-zone-certs"
+    """gkemanagerzones-<prefix>-dns-zone-certs: what core-stack reads on
+    Google Cloud (as /EKSManagerZones/gkemanagerzones-<prefix>-dns-zone-certs on AWS)."""
+    return f"gkemanagerzones-{spec['name']}-dns-zone-certs"
 
 
 # ---------------------------------------------------------------- commands

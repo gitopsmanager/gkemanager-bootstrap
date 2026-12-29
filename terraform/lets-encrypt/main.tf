@@ -5,7 +5,7 @@
 # -----------------------------------------------------------------------------
 # Issues *.<zone> from Let's Encrypt via DNS-01 against the zone's public Cloud
 # DNS zone and stores the result in the shared services project's Secret
-# Manager, one secret per zone: <prefix>-dns-zone-certs, which core-stack's
+# Manager, one secret per zone: gkemanagerzones-<prefix>-dns-zone-certs, which core-stack's
 # zone certificate ExternalSecrets read on Google Cloud. Nothing here talks to
 # Kubernetes.
 #
@@ -14,7 +14,7 @@
 #   - No assume-role hop. The identity running this (the environment workflows'
 #     service account) holds Cloud DNS's role in the zone's project directly.
 #   - Secret Manager names are bare (no "/"), as core-stack reads them on
-#     Google Cloud: <prefix>-dns-zone-certs, not /EKSManagerZones/...
+#     Google Cloud: gkemanagerzones-<prefix>-dns-zone-certs, for /EKSManagerZones/...
 #   - One state per environment, so one zone per run.
 #
 # Renewal is apply-driven: the provider reissues only when a certificate is
@@ -29,11 +29,12 @@
 # -----------------------------------------------------------------------------
 
 locals {
-  # <prefix>-dns-zone-certs, as written: prefixes are lower-case letters,
-  # digits and dashes only (scripts/environment.py refuses anything else).
+  # gkemanagerzones-<prefix>-dns-zone-certs, the prefix as written: prefixes
+  # are lower-case letters, digits and dashes only (scripts/environment.py
+  # refuses anything else).
   secret_names = {
     for k, z in var.hosted_zones :
-    k => "${z.dns_zone_prefix}-dns-zone-certs"
+    k => "gkemanagerzones-${z.dns_zone_prefix}-dns-zone-certs"
   }
 }
 

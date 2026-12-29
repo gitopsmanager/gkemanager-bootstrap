@@ -3,7 +3,7 @@
 # One Let's Encrypt wildcard certificate for an environment's zone
 # (*.<name>.gcp.<domain>): issued by DNS-01 against the environment's PUBLIC
 # Cloud DNS zone (terraform/lets-encrypt) and stored in the shared services
-# project's Secret Manager as <name>-dns-zone-certs (tls.crt, tls.key, ca.crt),
+# project's Secret Manager as gkemanagerzones-<name>-dns-zone-certs (tls.crt, tls.key, ca.crt),
 # which core-stack's zone certificate ExternalSecrets read. The Google Cloud
 # port of eksmanager-bootstrap's and aksmanager-bootstrap's Let's Encrypt
 # pipelines, and built as they are: the work is done inside the cloud, by the
@@ -37,7 +37,7 @@
 # that: the request is what the weekly run repeats.
 #
 # What the job refuses, before anything is issued or written:
-#   - a secret <name>-dns-zone-certs that this pipeline did not write (no label
+#   - a secret gkemanagerzones-<name>-dns-zone-certs that this pipeline did not write (no label
 #     managed-by=terraform): a certificate saved by hand is never overwritten
 #   - staging on, when the secret holds a production certificate: a trusted
 #     certificate is never replaced by an untrusted one
@@ -49,7 +49,7 @@
 # runs as a service account of its own (gom-lets-encrypt, which setup.sh makes
 # with ENVIRONMENTS=1): it may write record sets in the environment projects'
 # zones (the challenge; it cannot make or delete a zone), the
-# <prefix>-dns-zone-certs secrets and no other secret, and its own folder of
+# gkemanagerzones-<prefix>-dns-zone-certs secrets and no other secret, and its own folder of
 # each environment in the state bucket, which holds the certificate's private
 # key. A public zone the file names in another project needs that project in
 # setup.sh's ENVIRONMENT_PROJECTS.

@@ -1133,7 +1133,7 @@ class LetsEncrypt(Refusing):
         self.assertEqual((doc["cost_label_name"], doc["cost_label_value"]), ("team", "platform"))
 
     def test_secret_name_is_what_core_stack_reads(self):
-        self.assertEqual(env.cert_secret_name(example()), "dev-dns-zone-certs")
+        self.assertEqual(env.cert_secret_name(example()), "gkemanagerzones-dev-dns-zone-certs")
 
     def test_renew_now(self):
         spec = example()
@@ -2042,14 +2042,14 @@ class CommandLine(unittest.TestCase):
         outputs = self.github_output()
         code, out = run([*le, "--staging", "true", "--runtime", '{"cost_label_name": "team"}'])
         self.assertEqual(code, 0, out)
-        self.assertIn("*.dev.gcp.acme.com -> dev-dns-zone-certs in acme-shared (STAGING: an untrusted root)", out)
+        self.assertIn("*.dev.gcp.acme.com -> gkemanagerzones-dev-dns-zone-certs in acme-shared (STAGING: an untrusted root)", out)
         doc = self.read("build", "lets-encrypt.auto.tfvars.json")
         self.assertTrue(doc["acme_use_staging"])
         self.assertEqual(doc["cost_label_name"], "team")
         self.assertEqual(doc["hosted_zones"]["dev"]["managed_zone"], "dev-gcp-public")
         self.assertNotIn("min_days_remaining", doc)
         self.assertEqual(outputs(), {
-            "tfvars": os.path.join(self.build, "lets-encrypt.auto.tfvars.json"), "secret": "dev-dns-zone-certs",
+            "tfvars": os.path.join(self.build, "lets-encrypt.auto.tfvars.json"), "secret": "gkemanagerzones-dev-dns-zone-certs",
             "dns_name": "dev.gcp.acme.com", "zone_project": "acme-dev", "managed_zone": "dev-gcp-public"})
 
         code, out = run([*le, "--staging", "false", "--renew-now"])

@@ -15,8 +15,10 @@
 #   Argo CD itself               from core-stack's argo-cd component, and its
 #                                infra project
 #
-# Secret names are bare in Secret Manager (no "/"), as core-stack reads them
-# on Google Cloud: <cluster>-argocd-admin-secret, global-cd-repo-secret.
+# Secret names in Secret Manager (no "/" there), as core-stack reads them on
+# Google Cloud: gkemanager-<name> for what is /EKSManager/<name> on AWS
+# (gkemanager-<cluster>-argocd-admin-secret, gkemanager-global-cd-repo-secret)
+# and gkemanagerzones-<zone prefix>-dns-zone-certs for a zone's certificate.
 # StorageClasses as on EKS and AKS: default-retain (which the Elasticsearch
 # volumes ask for) and default, neither GKE's default class (standard-rwo is
 # left alone).
@@ -24,8 +26,8 @@
 # -----------------------------------------------------------------------------
 
 locals {
-  admin_secret_name   = "${var.cluster.name}-argocd-admin-secret"
-  cd_repo_secret_name = "global-cd-repo-secret"
+  admin_secret_name   = "gkemanager-${var.cluster.name}-argocd-admin-secret"
+  cd_repo_secret_name = "gkemanager-global-cd-repo-secret"
   namespaces          = setunion(toset(var.cluster.global_namespaces), toset(["argocd"]))
   workload_pool       = "${var.cluster.project}.svc.id.goog"
 
@@ -39,6 +41,18 @@ locals {
 
 data "google_project" "cluster" {
   project_id = var.cluster.project
+}
+
+# The shared services project's number: a secret's resource name, which the
+# condition on External Secrets' grant compares, carries the number.
+data "google_project" "secrets" {
+  provider   = google.secrets
+  project_id = var.runtime.secrets_project
+}
+
+locals {
+  secrets_base  = "projects/${data.google_project.secrets.number}/secrets/"
+  zone_cert_res = "${local.secrets_base}gkemanagerzones-${var.cluster.zone_prefix}-dns-zone-certs"
 }
 
 # ----------------------------------------------------------- StorageClasses
@@ -109,13 +123,28 @@ resource "google_secret_manager_secret_version" "argocd_admin" {
 }
 
 # ------------------------------------------------ Workload Identity grants
-# External Secrets reads every secret in the shared services project, as the
-# store does on AWS and Azure; external-dns manages the zone's records.
+# External Secrets reads, in the shared services project, the secrets named
+# gkemanager-* (what is under /EKSManager/ on AWS) and this cluster's own
+# zone certificate, gkemanagerzones-<zone prefix>-dns-zone-certs, and no
+# other secret: not the bootstrap's own (gom-runner-github-app,
+# gom-record-github-app), and not another zone's certificate. A secret and
+# its versions: "<secret>" and "<secret>/versions/<n>". external-dns manages
+# the zone's records.
 resource "google_project_iam_member" "eso_secrets" {
   provider = google.secrets
   project  = var.runtime.secrets_project
   role     = "roles/secretmanager.secretAccessor"
   member   = local.ksa.eso
+
+  condition {
+    title       = "gkemanager-${var.cluster.name}"
+    description = "Only gkemanager-* and the zone certificate of ${var.cluster.zone_prefix}"
+    expression = join(" || ", [
+      "resource.name.startsWith(\"${local.secrets_base}gkemanager-\")",
+      "resource.name == \"${local.zone_cert_res}\"",
+      "resource.name.startsWith(\"${local.zone_cert_res}/\")",
+    ])
+  }
 }
 
 resource "google_project_iam_member" "external_dns" {

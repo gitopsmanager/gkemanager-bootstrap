@@ -37,7 +37,7 @@ written and committed first ("Try it from nothing", step 7).
 | `1-cluster` | The cluster in your VPC and subnet (VPC-native), private nodes, the control plane's DNS-based endpoint, Workload Identity, the REGULAR release channel with a maintenance window ("GKE's own upgrades", below), and a node service account with only logging, monitoring and image-pull roles (image pull also in the shared services project, where the example app's image is kept) |
 | `identity-cnrm` | Config Connector's own identity (`terraform/cluster-identities/cnrm`): the service account `cnrm-<cluster>`, its Workload Identity binding for `cnrm-system/cnrm-controller-manager-nodepools`, node pool calls through a custom role and actAs on the node service account only, `gom-*` service accounts through a conditioned custom role, and project IAM changes limited to a fixed list of roles. Never deleted or replaced by a run |
 | `2-nodepools` | The bootstrap pool only: one node per zone, the size of the file's `general` pool, labelled `sku=general` (Traefik runs on `sku=general`), Workload Identity metadata, auto-repair and auto-upgrade on (GKE keeps the nodes patched, in the cluster's maintenance window) |
-| `3-platform` | StorageClasses `default-retain` and `default` (as on EKS and AKS); the cluster file's namespaces; the Argo CD admin password in Secret Manager (`<cluster>-argocd-admin-secret`); Workload Identity grants (External Secrets may read the shared services project's secrets, external-dns may manage the Cloud DNS zone); Argo CD from core-stack, and its `infra` project |
+| `3-platform` | StorageClasses `default-retain` and `default` (as on EKS and AKS); the cluster file's namespaces; the Argo CD admin password in Secret Manager (`gkemanager-<cluster>-argocd-admin-secret`); Workload Identity grants (External Secrets may read, in the shared services project, the secrets named `gkemanager-*` and its own zone's certificate, and no other; external-dns may manage the Cloud DNS zone); Argo CD from core-stack, and its `infra` project |
 
 Then it records the cluster in `clusters/<name>.outputs.json` (project,
 location, network, DNS endpoint), which core-stack's install reads.
@@ -72,7 +72,7 @@ the zones and a runner as well, and replaces the first and fourth points here.
   it the control plane takes an address from the subnet).
 - **A GCS bucket** for the state.
 - **The shared services project's Secret Manager** holding
-  `global-cd-repo-secret`: the CD repo's GitHub App, as GitOps Manager writes
+  `gkemanager-global-cd-repo-secret`: the CD repo's GitHub App, as GitOps Manager writes
   it (a Kubernetes Secret manifest as JSON).
 - **A runner** on the network with the label `gom-gcp-long`: GitOps
   Manager's long-job runner on Google Cloud (the subscription's, core-stack's
@@ -218,7 +218,7 @@ makes nothing for this unless asked.
 >   a secret be *created* under that condition is the least certain. If the
 >   first certificate run is refused creating the secret, create the empty
 >   secret once by hand with the label `managed-by=terraform`
->   (`gcloud secrets create <name>-dns-zone-certs --labels managed-by=terraform`)
+>   (`gcloud secrets create gkemanagerzones-<name>-dns-zone-certs --labels managed-by=terraform`)
 >   and import it, or replace the grant with an unconditioned
 >   `roles/secretmanager.admin` for `gom-lets-encrypt` and accept that it
 >   can then read every secret in the shared services project;
@@ -322,7 +322,7 @@ Two names. The workflows' `environment` input is the file's name without
 (`environments/<environment>.outputs.json`). `name` inside the file is the
 DNS zone prefix: the zones are `<name>.gcp.<domain>` (`dev.gcp.acme.com`),
 public and private with the same name, and the zone certificate's secret is
-`<name>-dns-zone-certs`. They may be the same word, and usually are.
+`gkemanagerzones-<name>-dns-zone-certs`. They may be the same word, and usually are.
 
 | Piece | What it is |
 |---|---|
@@ -405,14 +405,14 @@ this repo:
    ```
 
    The runner App (`gom-runner-github-app`) registers the runner. The CD App
-   (`global-cd-repo-secret`) is how Argo CD reads your CD repo and the
+   (`gkemanager-global-cd-repo-secret`) is how Argo CD reads your CD repo and the
    workflows write to it. The record App (`gom-record-github-app`) commits
    the cluster files and records to your copy of this repo and reads your
    copy of core-stack: name both with `--record-repo`. All three are read
    from Secret Manager on the runner; no key is put on GitHub.
 
    The runner App is stored a second time, as
-   `global-arc-global-arc-runner-<org>`: the core stack's deploy runner set
+   `gkemanager-global-arc-global-arc-runner-<org>`: the core stack's deploy runner set
    on a cluster registers on your organization as that same App (step 8).
    Apps made before this copy existed get it, with no new App and no
    browser, from
@@ -465,7 +465,7 @@ or `destroy`), `dry_run` (plan only; changes nothing), and `confirm` and
    `stacks/example-gcp.json` to `stacks/<cluster>.json` and set the
    projects, the zone and `cd_repo`. Headlamp signs people in through Entra
    ID: without the sign-in the identity bootstrap writes
-   (`global-headlamp-oidc` in Secret Manager), set `install_headlamp` to
+   (`gkemanager-global-headlamp-oidc` in Secret Manager), set `install_headlamp` to
    `false` in that file, or the install stops before it installs anything.
    `install_arc` (on) installs the GitHub Actions runner controller and one
    deploy runner set, `gcp-linux-self-hosted-deploy-runner`, which registers
@@ -515,7 +515,7 @@ Cloud:
 | Service account | What runs as it | Holds | In the state bucket |
 |---|---|---|---|
 | `gom-shared-services` | The Cloud Build build that makes shared services (`scripts/shared-services.sh` starts it) | `roles/compute.networkAdmin` and `roles/dns.admin` in the network project; `roles/run.admin`, `roles/cloudscheduler.admin` and `roles/logging.logWriter` in the shared services project; it may deploy as `gom-runner` and `gom-lets-encrypt` | only under `shared-services/` (its state, the build's source, log and record) |
-| `gom-lets-encrypt` | The certificate job (Cloud Run), started by the **lets-encrypt** workflow and every week by Cloud Scheduler | In each environment project (`ENVIRONMENT_PROJECTS`, default `CLUSTER_PROJECTS`) a custom role, `gomEnvironmentCertsDns`: read zones, and read and write record sets (the DNS-01 challenge); it cannot make or delete a zone. In the shared services project `roles/secretmanager.admin`, only on secrets named `<prefix>-dns-zone-certs` | only under `environments/<environment>/lets-encrypt/` (this state holds the certificate's private key), and its own script under `lets-encrypt/source/`, to read |
+| `gom-lets-encrypt` | The certificate job (Cloud Run), started by the **lets-encrypt** workflow and every week by Cloud Scheduler | In each environment project (`ENVIRONMENT_PROJECTS`, default `CLUSTER_PROJECTS`) a custom role, `gomEnvironmentCertsDns`: read zones, and read and write record sets (the DNS-01 challenge); it cannot make or delete a zone. In the shared services project `roles/secretmanager.admin`, only on secrets named `gkemanagerzones-<prefix>-dns-zone-certs` | only under `environments/<environment>/lets-encrypt/` (this state holds the certificate's private key), and its own script under `lets-encrypt/source/`, to read |
 | `gom-runner` | The runner, and so every workflow that runs on it | below | all of it |
 
 `setup.sh` makes the first two with `ENVIRONMENTS=1` and the third with
@@ -562,6 +562,25 @@ and tell us, or open a pull request.
 
 A subnet you made yourself (`network.create` false) is not touched: give
 those agents Compute Network User on it.
+
+### Secret names
+
+Secret Manager has no folders, so a name's first word says whose a secret
+is, as the two paths do on AWS:
+
+| Name starts with | On AWS | What | Who reads it |
+|---|---|---|---|
+| `gkemanager-` | `/EKSManager/` | what the core stack reads: the CD repo's App (`gkemanager-global-cd-repo-secret`), the runner set's App (`gkemanager-global-arc-global-arc-runner-<org>`), a cluster's Argo CD admin password (`gkemanager-<cluster>-argocd-admin-secret`), Headlamp's sign-in (`gkemanager-global-headlamp-oidc`) | every cluster's External Secrets; the runner |
+| `gkemanagerzones-` | `/EKSManagerZones/` | a zone's certificate, `gkemanagerzones-<zone_prefix>-dns-zone-certs` | the External Secrets of clusters in that zone; the certificate job |
+| `gom-` | | the bootstrap's own: `gom-runner-github-app`, `gom-record-github-app` | the runner only |
+
+A cluster's External Secrets is granted Secret Manager Secret Accessor on
+the shared services project **with a condition** (`3-platform`): the names
+that start with `gkemanager-`, and its own zone's certificate. It cannot
+read the bootstrap's own secrets, another zone's certificate, or anything
+else you keep in that project. A secret of your own that an ExternalSecret
+should read is therefore named `gkemanager-<name>` too. The condition
+allows reading a secret by name, not listing the project's secrets.
 
 ### DNS
 
@@ -697,7 +716,7 @@ does, being on the network.
 
 Each environment gets `*.<name>.gcp.<domain>`, issued by DNS-01 against the
 environment's public zone and stored in the shared services project's Secret
-Manager as `<name>-dns-zone-certs` (`tls.crt` with the full chain,
+Manager as `gkemanagerzones-<name>-dns-zone-certs` (`tls.crt` with the full chain,
 `tls.key`, `ca.crt`), which core-stack's zone certificate ExternalSecrets
 read. It is the Google Cloud port of
 [`eksmanager-bootstrap`](https://github.com/gitopsmanager/eksmanager-bootstrap)'s
@@ -715,7 +734,7 @@ makes that certificate, and the core stack cannot install without one:
 Traefik and every web UI read it. Store one of your own, from any authority
 or self-signed for a try-out, before you run **install-core-stack**. It is
 one secret in the shared services project, named
-`<zone_prefix>-dns-zone-certs` after the stack file's `zone_prefix`, holding
+`gkemanagerzones-<zone_prefix>-dns-zone-certs` after the stack file's `zone_prefix`, holding
 one JSON object with three PEM texts: `{"tls.crt": "...", "tls.key": "...",
 "ca.crt": "..."}` (`tls.crt` with the full chain; `ca.crt` the authority
 that signed it, or the certificate itself when self-signed). The install
@@ -728,7 +747,7 @@ a mistake, and production allows only 5 certificates a week for the same
 name. When the whole path works, run it with `staging` off: the real
 certificate replaces the staging one in that run. Leave it off after that.
 
-The job refuses, before anything is issued: a `<name>-dns-zone-certs` it did
+The job refuses, before anything is issued: a `gkemanagerzones-<name>-dns-zone-certs` it did
 not write (a certificate saved by hand is never overwritten); `staging` on
 when the secret holds a production certificate; a zone that is not delegated
 yet; and an empty state when the secret is already there. The workflow
@@ -855,7 +874,7 @@ environment is in the shared services region.
 
 ## Not here yet
 
-- Writing the secrets (`global-cd-repo-secret`, the GitHub App's) into the
+- Writing the secrets (`gkemanager-global-cd-repo-secret`, the GitHub App's) into the
   shared services project: the GUI does it on the SaaS; `scripts/create-apps.sh`
   otherwise.
 - The cluster monitor on Google Cloud is core-stack's (`terraform/cluster-monitor-gcp`).

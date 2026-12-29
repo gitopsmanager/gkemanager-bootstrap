@@ -13,7 +13,7 @@ stores each one in Google Secret Manager, in your shared services project.
     Lets the bootstrap's runner register itself on your organization.
     Permissions: organization self-hosted runners: write, metadata: read.
     No webhook. Stored as the secret "gom-runner-github-app".
-    It is stored a second time as "global-arc-global-arc-runner-<org>" (the
+    It is stored a second time as "gkemanager-global-arc-global-arc-runner-<org>" (the
     organization's name in lower case): the name core-stack's runner sets
     read. With install_arc on, the core stack installs the GitHub Actions
     runner controller and one deploy runner set on the cluster, and that
@@ -24,7 +24,7 @@ stores each one in Google Secret Manager, in your shared services project.
     Lets Argo CD read your CD repo, and the workflows write to it.
     Permissions: contents: write, pull requests: write, metadata: read.
     No webhook. Installed on your CD repo and on no other repo. Stored as
-    the secret "global-cd-repo-secret".
+    the secret "gkemanager-global-cd-repo-secret".
 
   The record App (only with --record-repo)
     Lets this repo's workflows commit what they made (the cluster files and
@@ -109,12 +109,12 @@ from pathlib import Path
 API = "https://api.github.com"
 USER_AGENT = "gkemanager-bootstrap-create-apps"
 RUNNER_SECRET = "gom-runner-github-app"
-CD_SECRET = "global-cd-repo-secret"
+CD_SECRET = "gkemanager-global-cd-repo-secret"
 RECORD_SECRET = "gom-record-github-app"
 # The runner App a second time, under the name core-stack's runner sets read
 # (components/arc-runner-sets: global-arc-<the Secret's name on the cluster>,
 # and that Secret is global-arc-runner-<org>).
-ARC_SECRET_PREFIX = "global-arc-global-arc-runner-"
+ARC_SECRET_PREFIX = "gkemanager-global-arc-global-arc-runner-"
 RUNNER_KEYS = ("github_app_id", "github_app_installation_id",
                "github_app_private_key", "github_org_url")
 SECRET_LABELS = "managed-by=gkemanager-bootstrap"
@@ -1124,7 +1124,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--arc-secret-only", action="store_true",
                         help="make no App: store the runner App that is "
                              "already in Secret Manager a second time, as "
-                             "global-arc-global-arc-runner-<org>, where "
+                             "gkemanager-global-arc-global-arc-runner-<org>, where "
                              "core-stack's runner sets read it. For Apps "
                              "made before this script stored that copy")
     args = parser.parse_args(argv)

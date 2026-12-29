@@ -37,7 +37,7 @@
 # What a run refuses, before anything is issued or written (as on AWS and
 # Azure):
 #   - a zone that is not public, or not delegated on the internet yet
-#   - a secret <prefix>-dns-zone-certs this pipeline did not write (no label
+#   - a secret gkemanagerzones-<prefix>-dns-zone-certs this pipeline did not write (no label
 #     managed-by=terraform): a certificate saved by hand is never overwritten
 #   - staging on, when the secret holds a production certificate
 #   - an empty state when the secret is there and is the pipeline's: the state
