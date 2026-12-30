@@ -195,7 +195,14 @@ fi
 
 if [ "$mode" = apply ] && [ "$rc" = 2 ]; then
   tf_run "$stage apply" -chdir="$dir" apply -input=false -no-color tfplan
-  [ "$rc" = 0 ] || { echo "::error::$stage: apply failed (exit code $rc)"; exit 1; }
+  # APPLY_FAILURE_PLAIN=1: the caller decides whether a failed apply is an
+  # error (the shared services destroy expects one while Cloud Run holds the
+  # subnet), so it is said without the annotation GitHub shows in red.
+  if [ "$rc" != 0 ]; then
+    if [ "${APPLY_FAILURE_PLAIN:-}" = 1 ]; then echo "$stage: apply stopped (exit code $rc)"
+    else echo "::error::$stage: apply failed (exit code $rc)"; fi
+    exit 1
+  fi
 fi
 
 # Outputs, for the next steps and the cluster's record.

@@ -114,9 +114,12 @@ print(len([a for a in found if str(a.get("subnetwork", "")).endswith("/subnetwor
 }
 
 if [ "$action" = destroy ] && [ "$mode" = apply ]; then
-  if ! stage_run; then
+  # A failed pass is not reported as an error by the stage itself: whether
+  # it is one is decided here, by what Cloud Run still holds.
+  if ! APPLY_FAILURE_PLAIN=1 stage_run; then
     held=$(held_by_cloud_run) || held=0
     if [ "${held:-0}" = 0 ]; then
+      echo "::error::shared-services: the destroy failed"
       echo "ERROR: the destroy failed. What Terraform said is above."
       exit 1
     fi
@@ -125,7 +128,7 @@ if [ "$action" = destroy ] && [ "$mode" = apply ]; then
     echo "Going on with everything else."
     # Terraform starts nothing new after a failure: a second pass removes
     # whatever the first did not get to.
-    stage_run || true
+    APPLY_FAILURE_PLAIN=1 stage_run || true
     held=$(held_by_cloud_run) || held=0
     if [ "${held:-0}" != 0 ]; then
       echo
