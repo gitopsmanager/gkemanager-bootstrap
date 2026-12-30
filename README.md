@@ -741,6 +741,12 @@ that signed it, or the certificate itself when self-signed). The install
 looks for it first and stops, before installing anything, when it is not
 there.
 
+`ca.crt` matters with a certificate no public authority signed: the example
+app's deploy signs in to Argo CD over HTTPS, and checks Argo CD's certificate
+against that `ca.crt` (core-stack `v0.1.0-alpha.19` and later). Your browser
+is not given it, and warns at each address until you trust the authority
+yourself.
+
 Run the workflow with `staging` on first (the default): Let's Encrypt's
 staging certificates chain to an untrusted root, but its rate limits forgive
 a mistake, and production allows only 5 certificates a week for the same

@@ -111,7 +111,8 @@ find_python || { echo "error: $PYTHON_PROBLEM" >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 
 # ensure_role <project> <role id> <title> <description> <permissions,comma-separated>
-# A custom role of the project: made when missing, left as it is when there.
+# A custom role of the project: made when missing; when there, given any
+# permission of this release that it lacks, and otherwise left as it is.
 #
 # A deleted custom role is still there for a while: Google Cloud keeps it for
 # 7 days, describe still answers for it (with deleted: true), and a grant of
@@ -127,7 +128,20 @@ ensure_role() {
       gcloud iam roles update "$2" --project "$1" --title "$3" --description "$4" --stage GA --permissions "$5" --quiet >/dev/null
       echo "role $2 was deleted in $1: restored, with this release's permissions"
     else
-      echo "role $2 exists in $1"
+      # A role made by an earlier release may lack a permission this release
+      # added. Only what is missing is added: nothing is taken away, so what
+      # you added to the role yourself stays.
+      local have want missing=""
+      have=$(gcloud iam roles describe "$2" --project "$1" --format='value(includedPermissions)' 2>/dev/null | tr ';' '\n')
+      for want in ${5//,/ }; do
+        grep -qxF "$want" <<<"$have" || missing="${missing:+$missing,}$want"
+      done
+      if [[ -n "$missing" ]]; then
+        gcloud iam roles update "$2" --project "$1" --add-permissions "$missing" --quiet >/dev/null
+        echo "role $2 exists in $1: added $missing"
+      else
+        echo "role $2 exists in $1"
+      fi
     fi
   else
     # After those 7 days the role is gone for good, but Google Cloud keeps its
@@ -228,11 +242,14 @@ fi
 # by container.clusters.get (GKE "API permissions"). container.clusters.update
 # also allows updating the cluster itself; it is the narrowest permission
 # GKE offers for node pool changes.
+# compute.instanceGroupManagers.get: after it creates a pool, Config Connector
+# reads the pool's instance group managers; without it that read is refused
+# (403) and the pool never becomes Ready.
 say "Config Connector's custom roles"
 for p in $CLUSTER_PROJECTS; do
   ensure_role "$p" gomCnrmNodePools "GitOps Manager node pools" \
     "Config Connector on a GKE cluster: node pool calls only (gkemanager-bootstrap)" \
-    container.clusters.get,container.clusters.update,container.operations.get,container.operations.list
+    container.clusters.get,container.clusters.update,container.operations.get,container.operations.list,compute.instanceGroupManagers.get
   ensure_role "$p" gomCnrmAppAccounts "GitOps Manager workload identities" \
     "Config Connector on a GKE cluster: service accounts and their IAM policies (gkemanager-bootstrap)" \
     iam.serviceAccounts.create,iam.serviceAccounts.delete,iam.serviceAccounts.get,iam.serviceAccounts.list,iam.serviceAccounts.update,iam.serviceAccounts.getIamPolicy,iam.serviceAccounts.setIamPolicy
