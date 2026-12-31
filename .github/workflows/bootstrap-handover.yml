@@ -83,6 +83,7 @@ jobs:
             "secrets_project": os.environ["SECRETS_PROJECT"],
             "dns_project": os.environ["DNS_PROJECT"],
             "cd_repo_url": "https://github.com/" + os.environ["CD_REPO"] + ".git",
+            "core_stack_dir": "",
             "cost_label_name": os.environ.get("COST_LABEL_NAME", ""),
             "cost_label_value": os.environ.get("COST_LABEL_VALUE", ""),
             "bootstrap_pool": False,
