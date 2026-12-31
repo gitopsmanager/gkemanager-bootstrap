@@ -126,6 +126,15 @@ cluster, or a zone), `zone_prefix`, `dns_zone`, `kubernetes_version`
 `node_pools` (one named `general` is required; `count` is per zone) and
 `global_namespaces`.
 
+**The size of `general`.** `e2-standard-8` (8 CPUs) is recommended, and is what
+a generated file has. `e2-standard-4` (4 CPUs) is the least the create accepts,
+and fits the core stack without Headlamp and ECK, with little to spare. Anything
+smaller is refused, because the stack does not fit: the bootstrap node is made
+the size of `general`, and on 2 CPUs Argo CD, Config Connector and External
+Secrets fill it before Traefik's pod arrives, so Traefik never becomes ready;
+and after the handover a single 2-CPU node cannot hold the stack at all. One
+`e2-standard-4` costs what two `e2-standard-2` cost.
+
 `network` is one of two shapes. Naming what exists, as the example does:
 `network`, `subnetwork`, `pods_range`, and optionally `services_range`,
 `master_cidr` and `project` (the network's project, when it is not the
@@ -587,7 +596,12 @@ allows reading a secret by name, not listing the project's secrets.
 Two different jobs, for the two zones of the same name.
 
 **1. Delegate the public zone.** The public zone exists so Let's Encrypt can
-check you own the name. `environment-dns` prints its four name servers. In
+check you own the name, and for nothing else: no address of the cluster is
+written to it. The stack file's `dns_zone_type` stays `private` (the default)
+when you use Let's Encrypt; core-stack's install refuses `public` on Google
+Cloud. The load balancer is internal, so with `public` its private addresses
+would go into the public zone, and everything inside the network, the runner
+too, would still be answered by the private zone, which would not have them. `environment-dns` prints its four name servers. In
 the zone that holds your domain (`acme.com`: at your registrar, or wherever
 its DNS is hosted), add an `NS` record set named `dev.gcp` with those four
 servers as its values. This is a delegation: it hands the name

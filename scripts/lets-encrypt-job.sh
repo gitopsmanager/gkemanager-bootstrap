@@ -128,8 +128,17 @@ one() {
   visibility=$(gcloud dns managed-zones describe "$zone" --project "$zone_project" --format 'value(visibility)') ||
     { echo "ERROR: could not read the zone $zone in $zone_project"; return 1; }
   [ "$visibility" = public ] || { echo "ERROR: $zone in $zone_project is not a public zone ($visibility): Let's Encrypt can only see a public one"; return 1; }
-  if ! command -v dig >/dev/null; then
-    echo "WARNING: dig is not in this image: the delegation of $dns_name is not checked"
+  # Asked of a public resolver over HTTPS: the runner image has curl and no
+  # dig, and from inside the network the private zone of the same name would
+  # answer in the public one's place. The answer's name servers, one a line;
+  # no line when the name has none; a failed lookup is not an answer.
+  if ! seen_ns=$(curl -fsS --max-time 20 "https://dns.google/resolve?name=${dns_name}&type=NS" 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if d.get("Status") not in (0, 3):
+    sys.exit(1)
+print("\n".join(sorted(a["data"].lower() for a in d.get("Answer", []) if a.get("type") == 2)))'); then
+    echo "WARNING: could not ask dns.google for the name servers of $dns_name: its delegation is not checked"
   else
     # An existing zone the file names may be a parent of the environment's
     # name: then there is no delegation of that name to check.
@@ -138,7 +147,7 @@ one() {
       echo "WARNING: $zone serves ${zone_dns%.}, not $dns_name itself: its delegation is not checked"
     else
       zone_ns=$(gcloud dns managed-zones describe "$zone" --project "$zone_project" --format 'value(nameServers)' | tr ';' '\n' | tr 'A-Z' 'a-z' | sort)
-      seen_ns=$(dig +short NS "$dns_name" @8.8.8.8 | tr 'A-Z' 'a-z' | sort)
+      seen_ns=$(printf '%s\n' "$seen_ns" | sed '/^$/d' | sort)
       if [ -z "$seen_ns" ]; then
         echo "ERROR: $dns_name has no NS records on the internet yet. Add the zone's name servers at the registrar or in the parent zone (environment-dns.yml printed them), wait for them to resolve, and run again:"
         echo "$zone_ns"

@@ -143,4 +143,13 @@ resource "google_secret_manager_secret_version" "wildcard" {
     "zone"      = each.value.public_dns_zone
     "prefix"    = each.value.dns_zone_prefix
   })
+
+  # A version cannot be changed, so a renewal replaces it. The new one first:
+  # Terraform's own order is destroy then create, and it destroys before it
+  # has asked Let's Encrypt for the certificate. An error from Let's Encrypt
+  # then left the secret with no version at all, and every cluster of the
+  # zone without its certificate until the next run passed.
+  lifecycle {
+    create_before_destroy = true
+  }
 }

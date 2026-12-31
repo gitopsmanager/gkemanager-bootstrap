@@ -39,6 +39,12 @@ PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 LOCATION_RE = re.compile(r"^[a-z]+-[a-z]+[0-9](-[a-z])?$")         # region or zone
 VERSION_RE = re.compile(r"^1\.[0-9]{2}$")
 MACHINE_RE = re.compile(r"^[a-z][a-z0-9]*-[a-z0-9-]+$")
+# The general pool's smallest machine. The bootstrap node is made the size of
+# the general pool, and the platform (Argo CD, Config Connector, External
+# Secrets) fills two CPUs before Traefik arrives: its pod then cannot start,
+# and after the handover one two-CPU node cannot hold the core stack.
+GENERAL_MIN_CPUS = 4
+SHARED_CORE = {"e2-micro", "e2-small", "e2-medium", "f1-micro", "g1-small"}
 NS_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 RESOURCE_RE = re.compile(r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$")
 # A zone prefix names its certificate secret as it is, on every cloud:
@@ -264,6 +270,21 @@ def other_cluster_files(clusters_dir, cluster):
     return out
 
 
+def machine_cpus(machine_type):
+    """The CPUs of a machine type, read from its name, or None when the name
+    does not say (a family we do not know is not refused). e2-standard-4: 4;
+    n2-custom-6-16384 and e2-custom-6-16384: 6; the shared-core types: 2,
+    which they are given only part of."""
+    m = str(machine_type)
+    if m in SHARED_CORE:
+        return 2
+    c = re.match(r"^[a-z][a-z0-9]*-custom-(\d+)-\d+(-ext)?$", m)
+    if c:
+        return int(c.group(1))
+    s = re.match(r"^[a-z][a-z0-9]*-[a-z]+[a-z0-9]*-(\d+)(-lssd|-metal)?$", m)
+    return int(s.group(1)) if s else None
+
+
 def validate(spec):
     errors = []
     extra = set(spec) - SPEC_KEYS
@@ -316,6 +337,15 @@ def validate(spec):
                 errors.append(f"node_pools.{name}.spot: true or false")
         if "general" not in pools:
             errors.append("node_pools: a pool named general (Traefik runs on sku=general nodes)")
+        elif isinstance(pools["general"], dict):
+            cpus = machine_cpus(pools["general"].get("machine_type", ""))
+            if cpus is not None and cpus < GENERAL_MIN_CPUS:
+                errors.append(
+                    f"node_pools.general.machine_type: {pools['general']['machine_type']} has {cpus} CPUs, and the "
+                    f"core stack does not fit on fewer than {GENERAL_MIN_CPUS}. Use e2-standard-4 at the least; "
+                    "e2-standard-8 is recommended, and is needed with Headlamp or ECK. (The bootstrap node is made "
+                    "this size: on 2 CPUs it is full before Traefik's pod arrives, and after the handover one such "
+                    "node cannot hold Argo CD and Config Connector.)")
     for ns in spec.get("global_namespaces", []):
         if not NS_RE.match(str(ns)):
             errors.append(f"global_namespaces: {ns!r} is not a namespace name")
