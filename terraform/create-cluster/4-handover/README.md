@@ -1,7 +1,7 @@
 <!-- Copyright (c) 2026 GitOps Manager, S.L. SPDX-License-Identifier: Apache-2.0 -->
 # 4-handover
 
-**Built, not yet tested** (GKE is on hold). There is no Terraform module here:
+There is no Terraform module here:
 the handover is a request the GitOps Manager GUI runs (Node pools, "Hand over
 from the create"), whose last step is this repo's
 [`bootstrap-handover.yml`](../../../.github/workflows/bootstrap-handover.yml).
@@ -19,7 +19,7 @@ identity the create has made (`terraform/cluster-identities/cnrm`).
 2. **The pools, rendered and waited on.** The cluster file's `node_pools`
    become core-stack `components/nodepools/values.<cluster>.yaml` entries:
    `general` and the rest as they are, a pool named `system` with
-   `System: true` (tainted `CriticalAddonsOnly`), `count` as `Min` and `Max`
+   `System: true` (tainted `CriticalAddonsOnly`), `count` as `Count` (and as `Min` and `Max`)
    (per zone), `disk_size` as `DiskSize`, `spot` as `Spot`. The nodepools task
    renders them into `<cluster>/nodepools/render/` in the CD repo as
    ContainerNodePools, syncs them, and waits until every pool is RUNNING at its
@@ -39,6 +39,6 @@ are Ready, so the cluster always has a pool. One way: once handed over, the
 pools and the adopted identity belong to the CD repo, not Terraform.
 
 On AWS and Azure the GUI starts the core stack and then this handover by
-itself after a create; on GKE, while it is on hold, both are started by hand.
+itself after a create; on GKE both are started by hand.
 A handover that stays failed or running for over an hour raises the
 `handover-stuck` ops alert.

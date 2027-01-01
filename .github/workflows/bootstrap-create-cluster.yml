@@ -20,10 +20,12 @@
 # Then install the core stack on it with core-stack's install-core-stack.yml,
 # with install_node_pool_operator on. The cluster file's pools come after
 # that, from the CD repo through Config Connector; the bootstrap pool then
-# goes (terraform/create-cluster/4-handover/README.md, not built yet).
+# goes (terraform/create-cluster/4-handover/README.md).
 #
 # Safe to re-run: each stage is its own state, and a stage that is up to date
-# plans no changes. Two runs for the same cluster queue rather than race.
+# plans no changes. After the handover, a re-run leaves the bootstrap pool
+# gone (see "Handed over already?"). Two runs for the same cluster queue
+# rather than race.
 #
 # The cluster file. With `environment`, a cluster that has no file yet gets
 # one: its project, zone and network from the environment and the shared
@@ -254,6 +256,45 @@ jobs:
           STAGE_DIR: terraform/cluster-identities/cnrm
           NO_DESTROY: "1"
         run: bash scripts/run_terraform_stage.sh identity-cnrm "${{ steps.prepare.outputs.project }}" "${{ inputs.cluster }}" "$STATE_BUCKET" apply "$TFVARS"
+
+      # After the handover the bootstrap pool is gone, and stays gone: the
+      # handover ran 2-nodepools with runtime.bootstrap_pool false. This run's
+      # tfvars leave it at its default, true, so without this a re-run after
+      # the handover would make the bootstrap pool again. Handed over means:
+      # the cluster has pools, none of them bootstrap, and at least one other.
+      # A create that failed before 2-nodepools has no pool at all, and gets
+      # its bootstrap pool as before.
+      - name: Handed over already?
+        id: handover
+        if: ${{ !inputs.file_only }}
+        env:
+          CLUSTER: ${{ inputs.cluster }}
+          PROJECT: ${{ steps.prepare.outputs.project }}
+          LOCATION: ${{ steps.prepare.outputs.location }}
+        run: |
+          set -euo pipefail
+          if ! gcloud container clusters describe "$CLUSTER" --project "$PROJECT" --location "$LOCATION" --format 'value(name)' > /dev/null 2>&1; then
+            echo "No cluster $CLUSTER yet: the bootstrap pool is made."
+            exit 0
+          fi
+          gcloud container node-pools list --cluster "$CLUSTER" --project "$PROJECT" --location "$LOCATION" --format json > "$RUNNER_TEMP/pools.json"
+          if python3 - "$RUNNER_TEMP/pools.json" <<'PY'
+          import json, sys
+          names = [p["name"] for p in json.load(open(sys.argv[1]))]
+          print("pools now: " + (", ".join(names) or "none"))
+          sys.exit(0 if names and "bootstrap" not in names else 1)
+          PY
+          then
+            python3 - "$TFVARS" <<'PY'
+          import json, sys
+          path = sys.argv[1]
+          tfvars = json.load(open(path))
+          tfvars["runtime"]["bootstrap_pool"] = False
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(tfvars, f, indent=2)
+          PY
+            echo "Handed over: no bootstrap pool, and the operator's pools run the cluster. The bootstrap pool is not made again."
+          fi
 
       - name: 2-nodepools
         if: ${{ !inputs.dry_run && !inputs.file_only }}
