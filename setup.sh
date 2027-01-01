@@ -20,6 +20,14 @@
 #      workflows read them there, on the runner. Nothing is a GitHub variable
 #      or secret
 #
+# --destroy removes what this script made (scripts/setup-destroy.sh, which
+# lists it): the service accounts and their grants, the custom roles, the
+# registry, the settings and, last, the state bucket. It refuses while a
+# Terraform state still holds a cluster, an environment or shared services,
+# asks for the shared services project's id first, and keeps the secrets
+# unless --delete-secrets is given. Same environment as below:
+#   SHARED_PROJECT=... REGION=... CLUSTER_PROJECTS="..." bash setup.sh --destroy
+#
 # Then a runner. Either the one this repo makes (the try-out, README "Try it
 # from nothing": NETWORK_PROJECT, ENVIRONMENTS=1, RUNNER=1 and
 # SHARED_SERVICES=1 below), or GitOps Manager's own (the product's:
@@ -90,6 +98,15 @@
 #   ENVIRONMENT_PROJECTS optional: space-separated projects environments go in
 #                        (their zones), default CLUSTER_PROJECTS
 set -euo pipefail
+
+# --destroy, anywhere on the line: the teardown, with the other arguments.
+for arg in "$@"; do
+  if [ "$arg" = --destroy ]; then
+    rest=()
+    for a in "$@"; do [ "$a" = --destroy ] || rest+=("$a"); done
+    exec bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/setup-destroy.sh" ${rest[@]+"${rest[@]}"}
+  fi
+done
 
 : "${SHARED_PROJECT:?set SHARED_PROJECT}"
 : "${REGION:?set REGION}"

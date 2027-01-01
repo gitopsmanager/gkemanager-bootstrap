@@ -527,6 +527,12 @@ Cloud:
 | `gom-lets-encrypt` | The certificate job (Cloud Run), started by the **lets-encrypt** workflow and every week by Cloud Scheduler | In each environment project (`ENVIRONMENT_PROJECTS`, default `CLUSTER_PROJECTS`) a custom role, `gomEnvironmentCertsDns`: read zones, and read and write record sets (the DNS-01 challenge); it cannot make or delete a zone. In the shared services project `roles/secretmanager.admin`, only on secrets named `gkemanagerzones-<prefix>-dns-zone-certs` | only under `environments/<environment>/lets-encrypt/` (this state holds the certificate's private key), and its own script under `lets-encrypt/source/`, to read |
 | `gom-runner` | The runner, and so every workflow that runs on it | below | all of it |
 
+**One runner, broad rights.** This is the open source try-out: every
+workflow on the runner acts as `gom-runner`, the destroy of a cluster
+included, and what stands between a workflow and a deleted cluster is typing
+the cluster's name twice. GitOps Manager's subscription is the restricted
+design: an identity for each workflow, and roles that name each action.
+
 `setup.sh` makes the first two with `ENVIRONMENTS=1` and the third with
 `RUNNER=1`. From before 24 Dec 2026 and no longer made or used: the workload
 identity pool `gom-github`, and the service accounts
@@ -864,11 +870,42 @@ CD admin password.
 Safe to run again after a failure. A cluster already deleted by hand is not
 an error: what is gone is skipped and the rest is removed.
 
-What `setup.sh` made
-(the bucket, the registry, the service accounts, the settings, the Shared
-VPC attachment)
-and the three GitHub Apps stay until you remove them by hand; none has a
-standing charge worth the name.
+#### Removing what `setup.sh` made
+
+Last, and only when you are done with the try-out or are moving to GitOps
+Manager's subscription (which is set up again from clean, not on top of
+this):
+
+```bash
+SHARED_PROJECT=... REGION=... CLUSTER_PROJECTS="..." bash setup.sh --destroy
+```
+
+with the same environment `setup.sh` was run with (`NETWORK_PROJECT`,
+`ENVIRONMENT_PROJECTS`, `STATE_BUCKET` and `REPOSITORY` too, when they were
+set then). It:
+
+- **refuses while anything made with the setup is left**: it reads every
+  Terraform state in the bucket, and stops, changing nothing, when one still
+  holds a cluster, an environment's zones or shared services, naming each and
+  the step above that removes it. The state is what knows how to remove a
+  thing, and the bucket is the last to go. A certificate's state does not
+  stop it: there is nothing to destroy for a certificate;
+- lists what it will remove and **asks for the shared services project's id**
+  (or `--confirm <project id>`);
+- removes the three service accounts and every role they hold in the
+  projects, the custom roles (`gomCnrmNodePools`, `gomCnrmAppAccounts`,
+  `gomEnvironmentCertsDns`, `gomGkeFirewall`), the Artifact Registry
+  repository if `setup.sh` made it, the settings, and the state bucket with
+  every version in it;
+- **keeps the secrets** (the GitHub Apps' keys, the zone certificates)
+  unless you add `--delete-secrets`.
+
+It does not touch the APIs that were enabled, the Shared VPC host and its
+attached projects, or the service accounts Config Connector made for
+workloads. The GitHub Apps are yours to delete, in GitHub. Google Cloud
+keeps a deleted custom role for 7 days: running `setup.sh` again in that
+time restores it. Safe to run again after a failure. *Not run in Google
+Cloud yet.*
 
 ### More environments, more projects
 
