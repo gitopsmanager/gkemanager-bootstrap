@@ -44,7 +44,8 @@ MACHINE_RE = re.compile(r"^[a-z][a-z0-9]*-[a-z0-9-]+$")
 # Secrets) fills two CPUs before Traefik arrives: its pod then cannot start,
 # and after the handover one two-CPU node cannot hold the core stack.
 GENERAL_MIN_CPUS = 4
-SHARED_CORE = {"e2-micro", "e2-small", "e2-medium", "f1-micro", "g1-small"}
+# Shared-core types: the CPUs the node shows, of which it is given only part.
+SHARED_CORE = {"e2-micro": 2, "e2-small": 2, "e2-medium": 2, "f1-micro": 1, "g1-small": 1}
 NS_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 RESOURCE_RE = re.compile(r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$")
 # A zone prefix names its certificate secret as it is, on every cloud:
@@ -273,12 +274,13 @@ def other_cluster_files(clusters_dir, cluster):
 def machine_cpus(machine_type):
     """The CPUs of a machine type, read from its name, or None when the name
     does not say (a family we do not know is not refused). e2-standard-4: 4;
-    n2-custom-6-16384 and e2-custom-6-16384: 6; the shared-core types: 2,
-    which they are given only part of."""
+    n2-custom-6-16384 and e2-custom-6-16384: 6; custom-2-4096, the older N1
+    form with no family in front: 2; the shared-core types: the 1 or 2 the
+    node shows, which they are given only part of."""
     m = str(machine_type)
     if m in SHARED_CORE:
-        return 2
-    c = re.match(r"^[a-z][a-z0-9]*-custom-(\d+)-\d+(-ext)?$", m)
+        return SHARED_CORE[m]
+    c = re.match(r"^(?:[a-z][a-z0-9]*-)?custom-(\d+)-\d+(-ext)?$", m)
     if c:
         return int(c.group(1))
     s = re.match(r"^[a-z][a-z0-9]*-[a-z]+[a-z0-9]*-(\d+)(-lssd|-metal)?$", m)
@@ -338,10 +340,14 @@ def validate(spec):
         if "general" not in pools:
             errors.append("node_pools: a pool named general (Traefik runs on sku=general nodes)")
         elif isinstance(pools["general"], dict):
-            cpus = machine_cpus(pools["general"].get("machine_type", ""))
+            machine = pools["general"].get("machine_type", "")
+            cpus = machine_cpus(machine)
             if cpus is not None and cpus < GENERAL_MIN_CPUS:
+                # A shared-core type is given only part of the CPUs it shows.
+                has = (f"is a shared-core type, given only part of {cpus} CPU{'s' if cpus != 1 else ''}"
+                       if machine in SHARED_CORE else f"has {cpus} CPU{'s' if cpus != 1 else ''}")
                 errors.append(
-                    f"node_pools.general.machine_type: {pools['general']['machine_type']} has {cpus} CPUs, and the "
+                    f"node_pools.general.machine_type: {machine} {has}, and the "
                     f"core stack does not fit on fewer than {GENERAL_MIN_CPUS}. Use e2-standard-4 at the least; "
                     "e2-standard-8 is recommended, and is needed with Headlamp or ECK. (The bootstrap node is made "
                     "this size: on 2 CPUs it is full before Traefik's pod arrives, and after the handover one such "
