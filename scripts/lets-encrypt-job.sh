@@ -132,14 +132,25 @@ one() {
   # dig, and from inside the network the private zone of the same name would
   # answer in the public one's place. The answer's name servers, one a line;
   # no line when the name has none; a failed lookup is not an answer.
-  if ! seen_ns=$(curl -fsS --max-time 20 "https://dns.google/resolve?name=${dns_name}&type=NS" 2>/dev/null | python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-if d.get("Status") not in (0, 3):
-    sys.exit(1)
-print("\n".join(sorted(a["data"].lower() for a in d.get("Answer", []) if a.get("type") == 2)))'); then
-    echo "WARNING: could not ask dns.google for the name servers of $dns_name: its delegation is not checked"
+  # The lookup's outcome is kept apart from its answer: curl failing is no
+  # answer at all (the check is skipped, with a warning), while an answer
+  # with Status 2 (SERVFAIL) is an answer: the name cannot be resolved, often
+  # because its DNSSEC is broken, and Let's Encrypt would fail the same way.
+  local doh_status
+  if ! curl -fsS --max-time 20 -o "$work/doh.json" "https://dns.google/resolve?name=${dns_name}&type=NS" 2>/dev/null; then
+    doh_status=unreachable
   else
+    doh_status=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("Status"))' "$work/doh.json" 2>/dev/null || echo invalid)
+  fi
+  if [ "$doh_status" = 2 ]; then
+    echo "ERROR: dns.google answered SERVFAIL (Status 2) for $dns_name: the name cannot be resolved on the internet, often because its DNSSEC is broken (a DS record at the registrar that does not match the zone, or a missing one). Let's Encrypt would fail the same way. Fix the DNSSEC delegation, or check with: curl -s 'https://dns.google/resolve?name=${dns_name}&type=NS'"
+    return 1
+  elif [ "$doh_status" != 0 ] && [ "$doh_status" != 3 ]; then
+    echo "WARNING: could not ask dns.google for the name servers of $dns_name ($doh_status): its delegation is not checked"
+  else
+    seen_ns=$(python3 -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+print("\n".join(sorted(a["data"].lower() for a in d.get("Answer", []) if a.get("type") == 2)))' "$work/doh.json")
     # An existing zone the file names may be a parent of the environment's
     # name: then there is no delegation of that name to check.
     zone_dns=$(gcloud dns managed-zones describe "$zone" --project "$zone_project" --format 'value(dnsName)')
